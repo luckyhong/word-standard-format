@@ -1,0 +1,12 @@
+{
+  "name": "word-standard-format",
+  "description": "总编室 Word 排版技能",
+  "owner": { "name": "总编室" },
+  "plugins": [
+    {
+      "name": "word-standard-format",
+      "source": "./",
+      "description": "按总编室标准生成、重排和检查 Word 文档"
+    }
+  ]
+}

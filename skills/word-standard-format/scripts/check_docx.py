@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""检查 .docx 是否符合《总编室Word文档写作与排版标准》，输出分级问题清单。
+
+用法：
+  check_docx.py 文件.docx [--format] [--json] [--alias 旧称=新称 ...]
+
+  --format   追加版式断言（页面、样式、域代码、表格、图片），参数取自 references/format-spec.md
+  --json     以 JSON 输出问题清单
+  --alias    追加需检查的新旧名称对，可多次使用
+
+退出码：0 = 无错误（可有警告）；1 = 有错误；2 = 文件无法读取。
+本模块的解析与断言函数同时供 build_docx.py 自检使用。
+
+依赖 python-docx、lxml：当前解释器缺少时，首次运行自动在 ~/.cache/word-standard-format/venv
+（可用环境变量 WSF_VENV 改位置）建虚拟环境安装，再用它重新执行本命令。
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+
+def ensure_deps():
+    """缺少 python-docx / lxml 时自动装进独立虚拟环境，并用该环境重新执行当前命令。"""
+    if all(importlib.util.find_spec(m) for m in ("docx", "lxml")):
+        return
+    if os.environ.get("WSF_BOOTSTRAPPED"):
+        raise SystemExit("已自动安装依赖但仍无法导入 python-docx/lxml，请检查网络或手动执行："
+                         "python3 -m pip install python-docx lxml")
+    venv = Path(os.environ.get("WSF_VENV") or Path.home() / ".cache" / "word-standard-format" / "venv")
+    py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not py.exists():
+        print(f"首次运行：在 {venv} 创建虚拟环境……", file=sys.stderr)
+        subprocess.check_call([sys.executable, "-m", "venv", str(venv)])
+    ok = subprocess.call([str(py), "-c", "import docx, lxml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    if not ok:
+        print("首次运行：安装 python-docx、lxml……", file=sys.stderr)
+        subprocess.check_call([str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                               "python-docx>=1.1", "lxml>=5"])
+    os.environ["WSF_BOOTSTRAPPED"] = "1"
+    main_script = os.path.abspath(sys.argv[0])
+    os.execv(str(py), [str(py), main_script, *sys.argv[1:]])
+
+
+ensure_deps()
+from lxml import etree  # noqa: E402
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+SPEC_PATH = SKILL_DIR / "references" / "format-spec.md"
+RULES_PATH = SKILL_DIR / "references" / "text-rules.md"
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+V_NS = "urn:schemas-microsoft-com:vml"
+NS = {"w": W_NS, "r": R_NS, "wp": WP_NS, "a": A_NS, "mc": MC_NS, "v": V_NS}
+
+
+def w(tag):
+    return "{%s}%s" % (W_NS, tag)
+
+
+def wval(el, attr="val"):
+    return None if el is None else el.get(w(attr))
+
+
+CJK = "\u3400-\u4dbf\u4e00-\u9fff"
+CN_PUNCT = "，。；：？！、（）《》“”‘’【】——…"
+EMPTY_HINT = "删除空段落，间距用段落设置控制"
+
+
+# ---------------------------------------------------------------- 参数读取
+def _json_block(md_path):
+    text = Path(md_path).read_text(encoding="utf-8")
+    m = re.search(r"```json\s*\n(.*?)\n```", text, re.S)
+    if not m:
+        raise SystemExit(f"未在 {md_path} 中找到 JSON 参数块")
+    return json.loads(m.group(1))
+
+
+def load_spec():
+    return _json_block(SPEC_PATH)
+
+
+def load_rules():
+    return _json_block(RULES_PATH)
+
+
+# ---------------------------------------------------------------- 文字抽取
+_SKIP_CONTAINERS = {w("del"), w("moveFrom"), w("instrText"), w("delText"),
+                    "{%s}Fallback" % MC_NS, w("txbxContent"), w("fldData")}
+
+
+def extract(p_el):
+    """抽取段落文字。返回 dict：text、segs[(文字, 是否加粗)]、images[blip元素或imagedata]、
+    page_breaks（手工分页符个数）、txbx（文本框内段落元素列表）。
+    跳过已删除修订、域代码、文本框（文本框段落另行返回）。"""
+    segs, images, txbx = [], [], []
+    page_breaks = 0
+
+    def run_bold(r):
+        rpr = r.find(w("rPr"))
+        if rpr is None:
+            return False
+        b = rpr.find(w("b"))
+        return b is not None and wval(b) not in ("0", "false", "off")
+
+    def walk(el):
+        nonlocal page_breaks
+        for ch in el:
+            tag = ch.tag
+            if tag in _SKIP_CONTAINERS:
+                if tag == w("txbxContent"):
+                    txbx.extend(ch.iter(w("p")))
+                continue
+            if tag == w("r"):
+                bold = run_bold(ch)
+                for rc in ch:
+                    t = rc.tag
+                    if t == w("t"):
+                        segs.append((rc.text or "", bold))
+                    elif t == w("tab"):
+                        segs.append(("\t", bold))
+                    elif t in (w("br"), w("cr")):
+                        if wval(rc, "type") == "page":
+                            page_breaks += 1
+                        elif wval(rc, "type") != "column":
+                            segs.append(("\n", bold))
+                    elif t == w("noBreakHyphen"):
+                        segs.append(("-", bold))
+                    elif t in (w("drawing"), w("pict"), "{%s}AlternateContent" % MC_NS, w("object")):
+                        blips = [x for x in rc.iter("{%s}blip" % A_NS) if not _in_fallback(x)]
+                        images.extend(blips)
+                        if not blips:
+                            images.extend(x for x in rc.iter("{%s}imagedata" % V_NS) if not _in_fallback(x))
+                        for tb in rc.iter(w("txbxContent")):
+                            if not any(a.tag == "{%s}Fallback" % MC_NS for a in tb.iterancestors()):
+                                txbx.extend(tb.iter(w("p")))
+                continue
+            if tag in (w("pPr"), w("rPr")):
+                continue
+            walk(ch)
+
+    walk(p_el)
+    text = "".join(s for s, _ in segs)
+    return {"text": text, "segs": segs, "images": images,
+            "page_breaks": page_breaks, "txbx": txbx}
+
+
+def _in_fallback(el):
+    return any(a.tag == "{%s}Fallback" % MC_NS for a in el.iterancestors())
+
+
+def plain(p_el):
+    return extract(p_el)["text"]
+
+
+# ---------------------------------------------------------------- 文档读取
+class Doc:
+    """直接读 zip 内 XML 的轻量文档模型（不依赖渲染）。"""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.z = zipfile.ZipFile(self.path)
+        self.document = etree.fromstring(self.z.read("word/document.xml"))
+        self.body = self.document.find(w("body"))
+        self.styles = etree.fromstring(self.z.read("word/styles.xml")) if "word/styles.xml" in self.z.namelist() else None
+        self.settings = etree.fromstring(self.z.read("word/settings.xml")) if "word/settings.xml" in self.z.namelist() else None
+        rel_path = "word/_rels/document.xml.rels"
+        self.rels = {}
+        if rel_path in self.z.namelist():
+            for rel in etree.fromstring(self.z.read(rel_path)):
+                self.rels[rel.get("Id")] = (rel.get("Type"), rel.get("Target"))
+        self._style_map = {}
+        if self.styles is not None:
+            for st in self.styles.findall(w("style")):
+                self._style_map[st.get(w("styleId"))] = st
+        self.toc_paras = self._find_toc_paras()
+
+    # --- 样式解析
+    def style_el(self, sid):
+        return self._style_map.get(sid)
+
+    def style_name(self, sid):
+        st = self.style_el(sid)
+        if st is None:
+            return (sid or "").lower()
+        n = st.find(w("name"))
+        return (wval(n) or sid or "").lower()
+
+    def style_chain(self, sid):
+        chain, seen = [], set()
+        while sid and sid not in seen:
+            seen.add(sid)
+            st = self.style_el(sid)
+            if st is None:
+                break
+            chain.append(st)
+            sid = wval(st.find(w("basedOn")))
+        return chain  # 从自身到最底层
+
+    def default_para_style(self):
+        if self.styles is None:
+            return None
+        for st in self.styles.findall(w("style")):
+            if st.get(w("type")) == "paragraph" and st.get(w("default")) in ("1", "true"):
+                return st.get(w("styleId"))
+        return None
+
+    def resolve(self, sid, ppr=None, rpr=None):
+        """合并 docDefaults → 样式链 → 段落直接格式 → 段落首个文字 run 的直接格式。"""
+        props = {}
+        layers = []
+        if self.styles is not None:
+            dd = self.styles.find(w("docDefaults"))
+            if dd is not None:
+                layers.append((dd.find("%s/%s" % (w("pPrDefault"), w("pPr"))), dd.find("%s/%s" % (w("rPrDefault"), w("rPr")))))
+        for st in reversed(self.style_chain(sid or self.default_para_style())):
+            layers.append((st.find(w("pPr")), st.find(w("rPr"))))
+        layers.append((ppr, rpr))
+        for p, r in layers:
+            if p is not None:
+                _merge_ppr(props, p)
+            if r is not None:
+                _merge_rpr(props, r)
+        return props
+
+    def para_style_id(self, p_el):
+        ps = p_el.find("%s/%s" % (w("pPr"), w("pStyle")))
+        return wval(ps) or self.default_para_style()
+
+    def heading_level(self, p_el):
+        sid = self.para_style_id(p_el)
+        name = self.style_name(sid)
+        m = re.match(r"(heading|标题)\s*(\d)$", name)
+        if m:
+            return int(m.group(2))
+        props = self.resolve(sid, p_el.find(w("pPr")))
+        if props.get("outline") is not None and props["outline"] < 9:
+            return props["outline"] + 1
+        return 0
+
+    # --- 目录域
+    def _find_toc_paras(self):
+        toc = set()
+        stack, cur_p = [], None
+        for el in self.body.iter(w("p"), w("fldChar"), w("instrText"), w("fldSimple")):
+            if el.tag == w("p"):
+                cur_p = el
+                if any(stack):
+                    toc.add(el)
+            elif el.tag == w("fldChar"):
+                t = wval(el, "fldCharType")
+                if t == "begin":
+                    stack.append(False)
+                elif t == "end" and stack:
+                    if stack[-1] and cur_p is not None:
+                        toc.add(cur_p)
+                    stack.pop()
+            elif el.tag == w("instrText"):
+                if stack and (el.text or "").strip().upper().startswith("TOC"):
+                    stack[-1] = True
+                    if cur_p is not None:
+                        toc.add(cur_p)
+            elif el.tag == w("fldSimple"):
+                if (wval(el, "instr") or "").strip().upper().startswith("TOC") and cur_p is not None:
+                    toc.add(cur_p)
+        # SDT 目录块
+        for sdt in self.body.iter(w("sdt")):
+            g = sdt.find(".//w:docPartGallery", NS)
+            if g is not None and "Table of Contents" in (wval(g) or ""):
+                for p in sdt.iter(w("p")):
+                    toc.add(p)
+        return toc
+
+    def toc_instrs(self):
+        out = []
+        for it in self.body.iter(w("instrText")):
+            if (it.text or "").strip().upper().startswith("TOC"):
+                out.append(it.text)
+        for fs in self.body.iter(w("fldSimple")):
+            if (wval(fs, "instr") or "").strip().upper().startswith("TOC"):
+                out.append(wval(fs, "instr"))
+        return out
+
+    # --- 块遍历
+    def blocks(self):
+        """按顺序产出 ('p', 元素) / ('tbl', 元素)，展开非目录 SDT。"""
+        def gen(parent):
+            for ch in parent:
+                if ch.tag == w("p"):
+                    yield ("p", ch)
+                elif ch.tag == w("tbl"):
+                    yield ("tbl", ch)
+                elif ch.tag == w("sdt"):
+                    c = ch.find(w("sdtContent"))
+                    if c is not None:
+                        yield from gen(c)
+        yield from gen(self.body)
+
+    def sections(self):
+        out = []
+        for sp in self.body.iter(w("sectPr")):
+            out.append(sp)
+        return out
+
+    def part_xml(self, rid):
+        target = self.rels.get(rid, (None, None))[1]
+        if not target:
+            return None
+        return etree.fromstring(self.z.read("word/" + target.lstrip("/").replace("word/", "", 1)))
+
+
+def _on(el):
+    return el is not None and wval(el) not in ("0", "false", "off")
+
+
+def _merge_ppr(props, p):
+    for tag, key in (("keepNext", "keep_next"), ("keepLines", "keep_lines"), ("pageBreakBefore", "page_break_before")):
+        el = p.find(w(tag))
+        if el is not None:
+            props[key] = _on(el)
+    sp = p.find(w("spacing"))
+    if sp is not None:
+        for a, k in (("line", "line"), ("lineRule", "line_rule"), ("before", "before"), ("after", "after"),
+                     ("beforeLines", "before_lines"), ("afterLines", "after_lines")):
+            v = sp.get(w(a))
+            if v is not None:
+                props[k] = v if a == "lineRule" else int(v)
+        if sp.get(w("before")) is not None and sp.get(w("beforeLines")) is None:
+            props.pop("before_lines", None)
+    ind = p.find(w("ind"))
+    if ind is not None:
+        for a, k in (("firstLine", "first_line"), ("firstLineChars", "first_line_chars"), ("left", "left"),
+                     ("leftChars", "left_chars"), ("hanging", "hanging"), ("start", "left")):
+            v = ind.get(w(a))
+            if v is not None:
+                props[k] = int(v)
+    jc = p.find(w("jc"))
+    if jc is not None:
+        props["jc"] = wval(jc)
+    ol = p.find(w("outlineLvl"))
+    if ol is not None:
+        props["outline"] = int(wval(ol))
+    tabs = p.find(w("tabs"))
+    if tabs is not None:
+        props["tabs"] = [(wval(t), int(wval(t, "pos")), wval(t, "leader")) for t in tabs.findall(w("tab"))]
+
+
+def _merge_rpr(props, r):
+    rf = r.find(w("rFonts"))
+    if rf is not None:
+        for a, k in (("ascii", "ascii"), ("hAnsi", "hansi"), ("eastAsia", "east_asia")):
+            v = rf.get(w(a))
+            if v is not None:
+                props[k] = v
+        themes = [a for a in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme") if rf.get(w(a)) is not None]
+        props["theme_fonts"] = themes
+    b = r.find(w("b"))
+    if b is not None:
+        props["bold"] = _on(b)
+    sz = r.find(w("sz"))
+    if sz is not None:
+        props["sz"] = int(wval(sz))
+    c = r.find(w("color"))
+    if c is not None:
+        props["color"] = (wval(c) or "").upper()
+        if c.get(w("themeColor")):
+            props["theme_color"] = c.get(w("themeColor"))
+
+
+# ---------------------------------------------------------------- 问题记录
+class Report:
+    def __init__(self):
+        self.items = []
+
+    def add(self, level, check, kind, where, snippet, advice):
+        self.items.append({"level": level, "check": check, "type": kind, "where": where,
+                           "snippet": snippet, "advice": advice})
+
+    def error(self, *a):
+        self.add("错误", *a)
+
+    def warn(self, *a):
+        self.add("警告", *a)
+
+    @property
+    def errors(self):
+        return [i for i in self.items if i["level"] == "错误"]
+
+
+def snip(text, start, end, pad=8):
+    s = max(0, start - pad)
+    e = min(len(text), end + pad)
+    frag = text[s:e].replace(" ", "␣").replace("\u3000", "□").replace("\t", "→").replace("\n", "↵")
+    return ("…" if s > 0 else "") + frag + ("…" if e < len(text) else "")
+
+
+def mask_quotes(text):
+    """把引号、书名号内的内容替换为占位符（保持位置），避免把引用的示例当成错误。"""
+    out = list(text)
+    for pat in (r"“[^“”]*”", r"‘[^‘’]*’", r"《[^《》]*》", r"「[^「」]*」"):
+        for m in re.finditer(pat, text):
+            for i in range(m.start() + 1, m.end() - 1):
+                out[i] = "\x00"
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- 文字单元
+class Unit:
+    def __init__(self, where, text, kind, el=None, style="", level=0, bold_all=False, pidx=None, is_caption=False):
+        self.where, self.text, self.kind, self.el = where, text, kind, el
+        self.style, self.level, self.bold_all, self.pidx = style, level, bold_all, pidx
+        self.is_caption = is_caption
+        self.centered = False
+
+
+HEADING_NUM = re.compile(r"^(\d+\.\d+\.\d+|\d+\.\d+|\d+\.|附录[A-Z]|第[一二三四五六七八九十]+[章节]|[一二三四五六七八九十]+、)")
+ENUM_RE = re.compile(r"^\s*(（[一二三四五六七八九十]+）|（\d+）|\d+\.(?!\d)|[①-⑳]|[一二三四五六七八九十]+、)")
+
+
+def is_caption_text(text):
+    t = text.strip()
+    return bool(re.match(r"^[图表]\s*\d+", t)) and len(t) <= 40 and not re.search(r"[。，；！？]", t)
+
+
+def looks_like_heading(text):
+    t = text.strip()
+    if not t or len(t) > 40 or not HEADING_NUM.match(t):
+        return False
+    if re.search(r"[。；，！？：:]$", t) or "。" in t:
+        return False
+    return True
+
+
+def collect_units(doc):
+    units = []
+    pidx = 0
+    tidx = 0
+    for kind, el in doc.blocks():
+        if kind == "p":
+            pidx += 1
+            if el in doc.toc_paras:
+                continue
+            info = extract(el)
+            sid = doc.para_style_id(el)
+            segs = [s for s in info["segs"] if s[0].strip()]
+            units.append(Unit(f"第{pidx}段", info["text"], "p", el, doc.style_name(sid), doc.heading_level(el),
+                              bool(segs) and all(b for _, b in segs), pidx,
+                              doc.style_name(sid) == "caption" or is_caption_text(info["text"])))
+            units[-1].centered = doc.resolve(sid, el.find(w("pPr"))).get("jc") == "center"
+        else:
+            tidx += 1
+            rows = el.findall(w("tr"))
+            skip_cols = set()
+            if rows:
+                for ci, tc in enumerate(rows[0].findall(w("tc"))):
+                    if "错误" in "".join(plain(p) for p in tc.iter(w("p"))):
+                        skip_cols.add(ci)
+            for ri, tr in enumerate(rows, 1):
+                for ci, tc in enumerate(tr.findall(w("tc")), 1):
+                    if (ci - 1) in skip_cols and ri > 1:
+                        continue
+                    for p in tc.iter(w("p")):
+                        units.append(Unit(f"表{tidx}第{ri}行第{ci}列", plain(p), "cell", p))
+    return units
+
+
+# ---------------------------------------------------------------- 十项检查
+SP = "[ \u00a0\u3000]"
+
+
+def check_spaces_between(units, rep):  # 检查 1
+    pat_cl = re.compile(f"(?<=[{CJK}]){SP}+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9%]){SP}+(?=[{CJK}])")
+    pat_cc = re.compile(f"(?<=[{CJK}]){SP}+(?=[{CJK}])")
+    for u in units:
+        t = mask_quotes(u.text)
+        if u.text.strip() == "目  录":
+            continue
+        exempt = set()
+        m = re.match(r"^\s*(附录[A-Z]|[图表]\d+)( )", u.text)
+        if m:
+            exempt.add(m.start(2))
+        for pat, msg in ((pat_cl, "中文与英文、数字之间不加空格"), (pat_cc, "中文与中文之间不加空格")):
+            for mm in pat.finditer(t):
+                if mm.start() in exempt:
+                    continue
+                rep.error(1, "多余空格", u.where, snip(u.text, mm.start(), mm.end()), msg + "（3.3（一））")
+
+
+def check_punct(units, rep):  # 检查 2
+    half = re.compile(f"(?<=[{CJK}{CN_PUNCT}])[,;?!:]|[,;?!:](?=[{CJK}])")
+    for u in units:
+        t = mask_quotes(u.text)
+        for m in half.finditer(t):
+            ch = t[m.start()]
+            if ch == ":" and m.start() > 0 and t[m.start() - 1].isdigit() and t[m.start() + 1:m.start() + 2].isdigit():
+                continue
+            full = {",": "，", ";": "；", "?": "？", "!": "！", ":": "："}[ch]
+            rep.error(2, "半角标点", u.where, snip(u.text, m.start(), m.end()), f"中文语境用全角“{full}”（3.1（一））")
+        for m in re.finditer(r"\(([^()]*)\)", t):
+            inner = m.group(1)
+            before = t[m.start() - 1] if m.start() else ""
+            if re.search(f"[{CJK}]", inner) or re.match(f"[{CJK}]", before):
+                rep.error(2, "半角标点", u.where, snip(u.text, m.start(), m.end()), "中文语境用全角括号“（）”（3.3（六））")
+        for m in re.finditer(f'(?<=[{CJK}])"|"(?=[{CJK}])', t):
+            rep.error(2, "半角标点", u.where, snip(u.text, m.start(), m.end()), "中文语境用全角引号“”（3.1（一））")
+        for m in re.finditer(f"(?<=[{CJK}])\\.(?=$|[{CJK}\\s])", t):
+            rep.error(2, "半角标点", u.where, snip(u.text, m.start(), m.end()), "句末用“。”（3.1（二））")
+        for m in re.finditer(r"。{3,}|\.{3,}", t):
+            rep.error(2, "省略号", u.where, snip(u.text, m.start(), m.end()), "省略号用“……”（3.1（二））")
+        for m in re.finditer(r"[，。；：、！？]{2,}", t):
+            if len(m.group()) >= 4:
+                continue  # 罗列标点符号本身
+            rep.error(2, "连用标点", u.where, snip(u.text, m.start(), m.end()), "删除多余标点（3.1（六））")
+        for m in re.finditer(r"(\d{4}\.\d{1,2}\.\d{1,2})\s*[-~～]\s*(\d{4}\.\d{1,2}\.\d{1,2})|第\d+\s*[-~～]\s*\d+页", t):
+            rep.error(2, "区间符号", u.where, snip(u.text, m.start(), m.end()), "数值区间用一字线“—”（3.2（三））")
+        for a, b in (("（", "）"), ("(", ")"), ("《", "》"), ("“", "”"), ("【", "】")):
+            if u.text.count(a) != u.text.count(b):
+                rep.error(2, "括号不配对", u.where, snip(u.text, 0, min(len(u.text), 30)), f"“{a}{b}”数量不一致，补齐或删除（3.1（八））")
+        for m in re.finditer(r"[。！？]）[。！？，；]", t):
+            rep.error(2, "括号内外标点", u.where, snip(u.text, m.start(), m.end()), "括号内外不能同时用句末标点（3.1（八））")
+        for m in re.finditer(r"[^。！？\s（]（[^（）]*。）", t):
+            if m.start() == 0:
+                continue
+            rep.error(2, "括号内外标点", u.where, snip(u.text, m.start(), m.end()), "括号内不是独立句子，句号移到括号外（3.1（八））")
+
+
+def check_space_layout(units, rep):  # 检查 3
+    for u in units:
+        if not u.text:
+            continue
+        if u.text.strip() == "目  录":
+            continue
+        m = re.match(r"^[ \u3000\t\u00a0]+", u.text)
+        if m and u.text.strip():
+            rep.error(3, "空格代替缩进", u.where, snip(u.text, 0, m.end()), "删除段首空格，用首行缩进2字符（2.4（三））")
+        m = re.search(r"[ \u3000\t\u00a0]+$", u.text)
+        if m and u.text.strip():
+            rep.error(3, "行末空格", u.where, snip(u.text, m.start(), m.end()), "删除段末空格（3.3（四））")
+        masked = mask_quotes(u.text)
+        core = masked.strip()
+        off = len(masked) - len(masked.lstrip())
+        for mm in re.finditer(r"[ \u3000\u00a0]{2,}", core):
+            rep.error(3, "连续空格", u.where, snip(u.text, mm.start() + off, mm.end() + off), "不得用连续空格凑位置，改用段落设置、制表位或表格（3.3（三））")
+
+
+def check_empty_and_breaks(doc, rep):  # 检查 4
+    pidx = 0
+    run_empty = []
+    prev_break = False
+    blocks = list(doc.blocks())
+
+    def flush():
+        if len(run_empty) >= 2:
+            rep.error(4, "连续空段落", f"第{run_empty[0]}—{run_empty[-1]}段", "¶" * len(run_empty), EMPTY_HINT + "（2.4（三））")
+        elif len(run_empty) == 1:
+            rep.warn(4, "空段落", f"第{run_empty[0]}段", "¶", EMPTY_HINT)
+        run_empty.clear()
+
+    for i, (kind, el) in enumerate(blocks):
+        if kind != "p":
+            flush()
+            prev_break = False
+            continue
+        pidx += 1
+        if el in doc.toc_paras:
+            flush()
+            continue
+        info = extract(el)
+        ppr = el.find(w("pPr"))
+        has_sect = ppr is not None and ppr.find(w("sectPr")) is not None
+        empty = not info["text"].strip() and not info["images"]
+        if info["page_breaks"]:
+            rep.error(4, "手工分页符", f"第{pidx}段", snip(info["text"], 0, min(20, len(info["text"]))) or "（仅分页符）",
+                      "删除分页符，换页用标题段前分页或分节（2.4（五）），避免空白页")
+        pbb = doc.resolve(doc.para_style_id(el), ppr).get("page_break_before")
+        if pbb and prev_break:
+            rep.error(4, "重复分页", f"第{pidx}段", snip(info["text"], 0, min(20, len(info["text"]))),
+                      "前一段已分页/分节，本段又设段前分页，会产生空白页")
+        if empty and not has_sect and not info["page_breaks"]:
+            run_empty.append(pidx)
+        else:
+            flush()
+        if has_sect and empty:
+            rep.warn(4, "分节符空段落", f"第{pidx}段", "¶§", "分节符放在上一段段尾，避免多出空行")
+        prev_break = bool(info["page_breaks"]) or has_sect or (empty and prev_break)
+    flush()
+
+
+def check_headings(doc, units, rep):  # 检查 5
+    last = 0
+    for u in units:
+        if u.kind != "p":
+            continue
+        t = u.text.strip()
+        if u.level:
+            if not t or re.fullmatch(r"[\d.、（）()一二三四五六七八九十A-Z]+", t):
+                rep.error(5, "空标题", u.where, u.text or "（空）", "删除空编号或补全标题内容（2.3（三））")
+            elif re.search(r"[。：:]$", t):
+                rep.error(5, "标题末尾标点", u.where, snip(t, len(t) - 6, len(t)), "标题末不加句号、冒号（2.3（六））")
+            if last and u.level > last + 1:
+                rep.warn(5, "标题跳级", u.where, t[:30], f"由{last}级直接跳到{u.level}级")
+            last = u.level
+            if re.match(r"^\d+(\.\d+)*\.?\s+\S", t) or re.match(r"^\d+(\.\d+)*、", t):
+                rep.error(5, "标题编号格式", u.where, t[:30], "编号与标题文字紧接，不加空格、不加顿号（2.3（三））")
+            continue
+        if u.is_caption:
+            continue
+        if looks_like_heading(t):
+            rep.error(5, "标题未套样式", u.where, t[:30], "改为套用“标题1/2/3”样式，否则进不了导航窗格与目录（2.3（四））")
+        elif u.bold_all and 0 < len(t) <= 30 and not re.search(r"[。；，]$", t) and not u.centered:
+            rep.warn(5, "疑似手工标题", u.where, t[:30], "若为标题，套用标题样式；若为强调，保持正文样式")
+
+
+def check_toc(doc, units, rep):  # 检查 6
+    instrs = doc.toc_instrs()
+    body_chars = sum(len(u.text) for u in units)
+    if not instrs:
+        if body_chars > 3300:
+            rep.error(6, "缺少目录", "全文", f"正文约{body_chars}字", "正文5页以上须插入Word自动目录（2.2（三）、（六））")
+        return
+    if not re.search(r'\\o\s+"1-2"', instrs[0]):
+        rep.error(6, "目录级别", "目录域", instrs[0].strip(), '目录只显示一、二级标题：TOC \\o "1-2" \\h \\z \\u')
+    entries = []
+    for p in doc.body.iter(w("p")):
+        if p in doc.toc_paras:
+            t = plain(p)
+            if "\t" in t:
+                entries.append(re.sub(r"\s+$", "", t.rsplit("\t", 1)[0]).strip())
+    heads = [u.text.strip() for u in units if u.kind == "p" and 1 <= u.level <= 2]
+    if not entries:
+        rep.warn(6, "目录未更新", "目录域", "目录尚无条目", "在Word中全选后按F9，选择“更新整个目录”，再核对页码")
+        return
+    for h in heads:
+        if h not in entries:
+            rep.error(6, "目录漏章", "目录域", h[:30], "正文标题不在目录中，更新目录或改为标题样式")
+    for e in entries:
+        if e not in heads:
+            rep.error(6, "目录与正文不一致", "目录域", e[:30], "目录条目与正文标题逐字不一致，更新整个目录")
+
+
+def check_captions(units, rep):  # 检查 7
+    seq = {"图": 0, "表": 0}
+    nums = {"图": set(), "表": set()}
+    for u in units:
+        if u.kind != "p" or u.level:
+            continue
+        t = u.text
+        m = re.match(r"^\s*([图表])\s*(\d+)(\s*)(.*)$", t)
+        if not m or not u.is_caption:
+            continue
+        kind, n, title = m.group(1), int(m.group(2)), m.group(4)
+        nums[kind].add(n)
+        if not re.match(r"^[图表]\d+ \S", t):
+            rep.error(7, "图注表注格式", u.where, snip(t, 0, min(len(t), 16)),
+                      f"写作“{kind}{n} {title.strip()}”：{kind}与序号紧接，序号后空一个半角空格（2.5（四））")
+        if re.search(r"[。.]$", t.strip()):
+            rep.error(7, "图注表注格式", u.where, snip(t, len(t) - 8, len(t)), "图题、表题末尾不加句号（3.1（五））")
+        seq[kind] += 1
+        if n != seq[kind]:
+            rep.error(7, "编号不连续", u.where, t[:20], f"应为“{kind}{seq[kind]}”，全文连续编号")
+            seq[kind] = n
+    for u in units:
+        for m in re.finditer(r"如([图表])(\d+)所示", mask_quotes(u.text)):
+            if int(m.group(2)) not in nums[m.group(1)]:
+                rep.warn(7, "引用无对应", u.where, m.group(), f"文中没有“{m.group(1)}{m.group(2)}”")
+
+
+def check_terms(units, rules, aliases, rep):  # 检查 8
+    terms = rules["address_terms"]
+    hits = {t: [] for t in terms}
+    for u in units:
+        t = mask_quotes(u.text).replace("客户端", "\x00\x00\x00")
+        for term in terms:
+            if term in t:
+                hits[term].append(u)
+    present = [t for t in terms if hits[t]]
+    if len(present) >= 2:
+        major = max(present, key=lambda t: len(hits[t]))
+        for term in present:
+            if term == major:
+                continue
+            for u in hits[term]:
+                i = mask_quotes(u.text).find(term)
+                rep.error(8, "称谓混用", u.where, snip(u.text, i, i + len(term)),
+                          f"全文同时出现{'、'.join(present)}；统一为“{major}”（3.4（四））")
+    pairs = [tuple(p) for p in rules.get("name_pairs", [])] + aliases
+    for old, new in pairs:
+        o = [u for u in units if old in mask_quotes(u.text)]
+        n = [u for u in units if new in mask_quotes(u.text)]
+        if o and (n or (old, new) in aliases):
+            for u in o:
+                i = u.text.find(old)
+                rep.error(8, "新旧名称并存", u.where, snip(u.text, i, i + len(old)),
+                          f"“{old}”与“{new}”并存，全文统一为“{new}”（3.4（七））")
+
+
+CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def cn2int(s):
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (CN_NUM.get(a, 1) if a else 1) * 10 + (CN_NUM.get(b, 0) if b else 0)
+    return CN_NUM.get(s)
+
+
+def split_top(text, sep):
+    parts, depth, cur = [], 0, ""
+    for ch in text:
+        if ch in "（(“《【":
+            depth += 1
+        elif ch in "）)”》】":
+            depth = max(0, depth - 1)
+        if ch == sep and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return [p for p in parts if p.strip()]
+
+
+QTY = "个|项|类|条|种|点|段|处|步|件|遍|部分|方面"
+NUMS = "[一二两三四五六七八九十\\d]+"
+
+
+def check_counts(units, rep):  # 检查 9
+    paras = [u for u in units if u.kind == "p"]
+    for i, u in enumerate(paras):
+        t = mask_quotes(u.text)
+        for m in re.finditer(f"(以下|如下|下列)?({NUMS})({QTY})([{CJK}]{{0,6}}?)(：|:)", t):
+            n = cn2int(m.group(2))
+            if not n or n < 2:
+                continue
+            rest = t[m.end():]
+            rest = re.split(r"[。！？]", rest)[0]
+            if rest.strip():
+                sep = "；" if "；" in rest else ("、" if "、" in rest else "，")
+                got = len(split_top(rest, sep))
+            else:
+                got = count_following(paras, i)
+            report_count(rep, u, m, n, got)
+        for m in re.finditer(f"(以下|如下|下列)({NUMS})({QTY})", t):
+            if t[m.end():m.end() + 8].find("：") >= 0 and re.match(f"[{CJK}]{{0,6}}：", t[m.end():]):
+                continue  # 已由上一规则处理
+            n = cn2int(m.group(2))
+            if n and n >= 2:
+                report_count(rep, u, m, n, count_following(paras, i))
+
+
+def count_following(paras, i):
+    got, fam = 0, None
+    for v in paras[i + 1:]:
+        if v.level:
+            break
+        mm = ENUM_RE.match(v.text)
+        if not mm:
+            if got:
+                break
+            continue
+        f = re.sub(r"[\d一二三四五六七八九十①-⑳]+", "N", mm.group(1))
+        if fam is None:
+            fam = f
+        elif f != fam:
+            continue
+        got += 1
+    return got
+
+
+def report_count(rep, u, m, n, got):
+    if got >= 2 and got != n:
+        rep.error(9, "数量与列举不符", u.where, snip(u.text, m.start(), m.end()),
+                  f"写“{m.group(2)}{m.group(3)}{m.group(4) if m.lastindex >= 4 and m.group(4) else ''}”，实际列出{got}项；改为实际项数或补齐内容（3.2（六））")
+
+
+def check_typos(units, rules, rep):  # 检查 10
+    compiled = [(re.compile(r["pattern"]), r) for r in rules["typos"]]
+    for u in units:
+        t = mask_quotes(u.text)
+        for pat, r in compiled:
+            for m in pat.finditer(t):
+                fix = m.expand(r["fix"])
+                (rep.error if r["level"] == "error" else rep.warn)(
+                    10, f"错别字（{r['group']}）", u.where, snip(u.text, m.start(), m.end()), f"“{m.group()}”改为“{fix}”")
+        for ph in rules.get("placeholders", []):
+            i = t.find(ph)
+            if i >= 0:
+                rep.warn(10, "占位文字", u.where, snip(u.text, i, i + len(ph)), "交付前补全或删除占位文字（2.8（四））")
+
+
+def run_text_checks(path, aliases=()):
+    doc = Doc(path)
+    rules = load_rules()
+    rep = Report()
+    units = collect_units(doc)
+    check_spaces_between(units, rep)
+    check_punct(units, rep)
+    check_space_layout(units, rep)
+    check_empty_and_breaks(doc, rep)
+    check_headings(doc, units, rep)
+    check_toc(doc, units, rep)
+    check_captions(units, rep)
+    check_terms(units, rules, list(aliases), rep)
+    check_counts(units, rep)
+    check_typos(units, rules, rep)
+    return rep
+
+
+# ---------------------------------------------------------------- 版式断言
+def format_errors(path, spec=None):
+    """对照 format-spec.md 断言版式，返回错误描述列表（空列表 = 合格）。"""
+    spec = spec or load_spec()
+    d = Doc(path)
+    errs = []
+    E = errs.append
+    latin = spec["latin_font"]
+
+    def expect_style(sid, label, east, sz, bold, line=None, before=None, after=None, before_lines=None,
+                     jc=None, flc=None, outline=None, keep_next=None, left_chars=None, page_break_before=None):
+        st = d.style_el(sid)
+        if st is None:
+            E(f"缺少样式 {label}（{sid}）")
+            return
+        p = d.resolve(sid)
+        chk = [("中文字体", p.get("east_asia"), east), ("西文字体", p.get("ascii"), latin), ("西文字体hAnsi", p.get("hansi"), latin),
+               ("字号", p.get("sz"), sz), ("加粗", bool(p.get("bold")), bold)]
+        if line is not None:
+            chk.append(("行距", p.get("line"), line))
+        if before is not None:
+            chk.append(("段前", p.get("before", 0), before))
+        if after is not None:
+            chk.append(("段后", p.get("after", 0), after))
+        if before_lines is not None:
+            chk.append(("段前行数", p.get("before_lines"), before_lines))
+        if jc is not None:
+            chk.append(("对齐", p.get("jc"), jc))
+        if flc is not None:
+            chk.append(("首行缩进字符", p.get("first_line_chars", 0), flc))
+        if outline is not None:
+            chk.append(("大纲级别", p.get("outline"), outline))
+        if keep_next is not None:
+            chk.append(("与下段同页", bool(p.get("keep_next")), keep_next))
+        if left_chars is not None:
+            chk.append(("左缩进字符", p.get("left_chars", 0), left_chars))
+        if page_break_before is not None:
+            chk.append(("段前分页", bool(p.get("page_break_before")), page_break_before))
+        for name, got, want in chk:
+            if got != want:
+                E(f"样式 {label} 的{name}为 {got!r}，应为 {want!r}")
+        own = st.find("%s/%s" % (w("rPr"), w("rFonts")))
+        if own is not None and any(own.get(w(a)) for a in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme")):
+            E(f"样式 {label} 残留主题字体属性，会覆盖指定字体")
+        if p.get("theme_fonts"):
+            E(f"样式 {label} 继承了主题字体属性 {p['theme_fonts']}")
+        if p.get("color") not in (None, "000000", "AUTO") or p.get("theme_color"):
+            E(f"样式 {label} 颜色为 {p.get('color')}/{p.get('theme_color')}，应为黑色")
+
+    b = spec["body"]
+    expect_style("Normal", "正文", b["east_asia"], b["sz"], b["bold"], b["line"], b["before"], b["after"], jc=b["jc"], flc=b["first_line_chars"])
+    for lvl, h in spec["headings"].items():
+        expect_style(h["style_id"], f"标题{lvl}", h["east_asia"], h["sz"], h["bold"], h["line"], h["before"], h["after"],
+                     flc=0, outline=h["outline"], keep_next=True)
+    for key in ("toc1", "toc2"):
+        t = spec[key]
+        expect_style(t["style_id"], t["name"], t["east_asia"], t["sz"], t["bold"], t["line"], before_lines=t["before_lines"],
+                     flc=0, left_chars=t["left_chars"])
+    c = spec["caption"]
+    expect_style(c["style_id"], "图注", c["east_asia"], c["sz"], c["bold"], c["line"], c["before"], c["after"], jc=c["jc"], flc=0)
+    expect_style(_sid(spec["table_caption"]["style"]), "表题", c["east_asia"], c["sz"], c["bold"], c["line"],
+                 before_lines=spec["table_caption"]["before_lines"], jc=c["jc"], flc=0, keep_next=True)
+    for cv in spec["cover"]:
+        expect_style(_sid(cv["style"]), f"封面{cv['key']}", cv["east_asia"], cv["sz"], cv["bold"], spec["cover_line"], cv["before"], 0, jc="center", flc=0)
+    tt = spec["toc_title"]
+    expect_style(_sid(tt["style"]), "目录标题", tt["east_asia"], tt["sz"], tt["bold"], tt["line"], after=tt["after"], jc=tt["jc"], flc=0,
+                 page_break_before=True)
+    tb = spec["table"]
+    for role, sname in tb["styles"].items():
+        jc = {"header": "center", "left": "left", "right": "right", "center": "center"}[role]
+        expect_style(_sid(sname), f"表格{role}", tb["east_asia"], tb["sz"], role == "header", tb["line"], tb["before"], tb["after"], jc=jc, flc=0)
+    hd, ft = spec["header"], spec["footer"]
+    expect_style("Header", "页眉", hd["east_asia"], hd["sz"], hd["bold"], jc=hd["jc"], flc=0)
+    expect_style("Footer", "页脚", ft["east_asia"], ft["sz"], ft["bold"], jc=ft["jc"], flc=0)
+    im = spec["image"]
+    expect_style(_sid(im["style"]), "图片段落", b["east_asia"], b["sz"], False, im["line"], im["before"], im["after"], jc=im["jc"], flc=0, keep_next=True)
+
+    # 表格样式边框
+    ts = d.style_el(_sid(tb["style"]))
+    if ts is None:
+        E("缺少表格样式")
+    else:
+        bd = ts.find("%s/%s" % (w("tblPr"), w("tblBorders")))
+        for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            el = bd.find(w(side)) if bd is not None else None
+            if el is None or wval(el) != "single" or el.get(w("sz")) != str(tb["border_sz"]) or (el.get(w("color")) or "").upper() != tb["border_color"]:
+                E(f"表格样式边框 {side} 不是 {tb['border_sz'] / 8}磅单线黑色")
+
+    # 页面与分节
+    pg = spec["page"]
+    secs = d.sections()
+    if len(secs) != 2:
+        E(f"分节数为 {len(secs)}，应为 2（封面目录一节、正文一节）")
+    for i, sp in enumerate(secs, 1):
+        sz = sp.find(w("pgSz"))
+        mar = sp.find(w("pgMar"))
+        if sz is None or int(wval(sz, "w")) != pg["width"] or int(wval(sz, "h")) != pg["height"]:
+            E(f"第{i}节纸张不是A4")
+        for k in ("top", "bottom", "left", "right", "header", "footer"):
+            if mar is None or int(mar.get(w(k), -1)) != pg[k]:
+                E(f"第{i}节页边距 {k} 为 {None if mar is None else mar.get(w(k))}，应为 {pg[k]}")
+    if len(secs) == 2:
+        s1, s2 = secs
+        if s1.find(w("titlePg")) is None or not _on(s1.find(w("titlePg"))):
+            E("第1节未启用首页不同")
+        for ref in s1.findall(w("headerReference")) + s1.findall(w("footerReference")):
+            part = d.part_xml(ref.get("{%s}id" % R_NS))
+            txt = "".join(part.itertext()) if part is not None else ""
+            instr = " ".join(x.text or "" for x in part.iter(w("instrText"))) if part is not None else ""
+            if wval(ref, "type") == "first" and txt.strip():
+                E("封面页眉页脚应为空")
+            if ref.tag == w("footerReference") and "PAGE" in instr.upper():
+                E("目录页不得编页码")
+        if s1.find(w("type")) is not None and wval(s1.find(w("type"))) not in ("nextPage",):
+            E("第1节分节类型应为下一页")
+        pn = s2.find(w("pgNumType"))
+        if pn is None or pn.get(w("start")) != "1":
+            E("正文节页码未设为从1起")
+        if s2.find(w("titlePg")) is not None and _on(s2.find(w("titlePg"))):
+            E("正文节不应启用首页不同")
+        refs = {(r.tag, wval(r, "type")): r for r in s2.findall(w("headerReference")) + s2.findall(w("footerReference"))}
+        h = refs.get((w("headerReference"), "default"))
+        f = refs.get((w("footerReference"), "default"))
+        if h is None:
+            E("正文节缺少页眉")
+        else:
+            hx = d.part_xml(h.get("{%s}id" % R_NS))
+            if "".join(hx.itertext()).strip() != hd["text"]:
+                E(f"页眉文字应为“{hd['text']}”")
+            for p in hx.iter(w("p")):
+                if wval(p.find("%s/%s" % (w("pPr"), w("pStyle")))) != "Header":
+                    E("页眉段落未套用页眉样式")
+        if f is None:
+            E("正文节缺少页脚")
+        else:
+            fx = d.part_xml(f.get("{%s}id" % R_NS))
+            instr = " ".join(x.text or "" for x in fx.iter(w("instrText"))) + " ".join(wval(x, "instr") or "" for x in fx.iter(w("fldSimple")))
+            if spec["footer"]["field"] not in instr.upper():
+                E("页脚缺少 PAGE 域")
+
+    # 目录域
+    instrs = d.toc_instrs()
+    if not instrs:
+        E("缺少 TOC 域")
+    else:
+        if instrs[0].strip() != spec["toc_instr"]:
+            E(f"TOC 域代码为 {instrs[0].strip()}，应为 {spec['toc_instr']}")
+        dirty = [fc for fc in d.body.iter(w("fldChar")) if wval(fc, "fldCharType") == "begin" and fc.get(w("dirty")) in ("true", "1")]
+        if not dirty:
+            E("TOC 域未设置 dirty 标记")
+        upd = d.settings.find(w("updateFields")) if d.settings is not None else None
+        if upd is None or not _on(upd):
+            E("settings.xml 未设置 updateFields")
+
+    # 正文段落
+    allowed_ppr = {w("pStyle"), w("sectPr"), w("rPr")}
+    heading_ids = {h["style_id"] for h in spec["headings"].values()}
+    pidx = 0
+    seen_body = False
+    for kind, el in d.blocks():
+        if kind == "tbl":
+            _check_table(d, el, spec, E)
+            continue
+        pidx += 1
+        info = extract(el)
+        if info["page_breaks"]:
+            E(f"第{pidx}段含手工分页符")
+        ppr = el.find(w("pPr"))
+        sid = d.para_style_id(el)
+        if sid in heading_ids:
+            seen_body = True
+        if ppr is not None:
+            for ch in ppr:
+                if ch.tag in allowed_ppr:
+                    continue
+                if ch.tag == w("spacing") and set(ch.attrib) == {w("beforeLines")}:
+                    continue  # 表格后首段的半行间距
+                E(f"第{pidx}段有直接段落格式 {etree.QName(ch).localname}")
+        for r in el.iter(w("r")):
+            rpr = r.find(w("rPr"))
+            if rpr is None:
+                continue
+            for ch in rpr:
+                if ch.tag not in (w("b"), w("bCs"), w("i"), w("iCs"), w("noProof"), w("rStyle")):
+                    E(f"第{pidx}段有直接字符格式 {etree.QName(ch).localname}")
+        if seen_body and el not in d.toc_paras and not info["text"].strip() and not info["images"]:
+            E(f"第{pidx}段为空段落")
+        if info["images"]:
+            if sid != _sid(spec["image"]["style"]):
+                E(f"第{pidx}段图片未套用图片段落样式")
+        if is_caption_text(info["text"]) and sid not in heading_ids:
+            want = "Caption" if info["text"].lstrip().startswith("图") else _sid(spec["table_caption"]["style"])
+            if sid != want:
+                E(f"第{pidx}段图注/表题未套用 {want} 样式")
+    for anc in d.body.iter("{%s}anchor" % WP_NS):
+        E("存在浮动（非嵌入型）图片")
+    max_emu = spec["image"]["max_width"] * 635
+    for ext in d.body.iter("{%s}extent" % WP_NS):
+        if int(ext.get("cx")) > max_emu + 1:
+            E(f"图片宽度 {int(ext.get('cx')) / 360000:.2f}厘米 超出版心")
+    # 颜色
+    for c in d.body.iter(w("color")):
+        if (wval(c) or "").upper() not in ("000000", "AUTO"):
+            E(f"正文出现非黑色文字 {wval(c)}")
+    return errs
+
+
+def _sid(style_name):
+    return style_name.replace(" ", "")
+
+
+def _check_table(d, tbl, spec, E):
+    tb = spec["table"]
+    tpr = tbl.find(w("tblPr"))
+    lay = tpr.find(w("tblLayout")) if tpr is not None else None
+    if lay is None or wval(lay, "type") != "fixed":
+        E("表格未设置固定布局")
+    tw = tpr.find(w("tblW")) if tpr is not None else None
+    if tw is None or wval(tw, "type") != "dxa" or int(wval(tw, "w")) != tb["width"]:
+        E(f"表格宽度不是版心宽度 {tb['width']}")
+    ts = tpr.find(w("tblStyle")) if tpr is not None else None
+    if wval(ts) != _sid(tb["style"]):
+        E("表格未套用标准表格样式")
+    grid = [int(wval(g, "w")) for g in tbl.find(w("tblGrid")).findall(w("gridCol"))]
+    if sum(grid) != tb["width"]:
+        E(f"表格列宽合计 {sum(grid)} ≠ 版心 {tb['width']}")
+    rows = tbl.findall(w("tr"))
+    for ri, tr in enumerate(rows):
+        trpr = tr.find(w("trPr"))
+        if trpr is None or trpr.find(w("cantSplit")) is None:
+            E(f"表格第{ri + 1}行未设置行不跨页")
+        if ri == 0 and (trpr is None or trpr.find(w("tblHeader")) is None):
+            E("表格首行未设置跨页重复表头")
+        is_head = trpr is not None and trpr.find(w("tblHeader")) is not None
+        gi = 0
+        for tc in tr.findall(w("tc")):
+            tcpr = tc.find(w("tcPr"))
+            span = int(wval(tcpr.find(w("gridSpan"))) or 1) if tcpr is not None and tcpr.find(w("gridSpan")) is not None else 1
+            want_w = sum(grid[gi:gi + span])
+            tcw = tcpr.find(w("tcW")) if tcpr is not None else None
+            if tcw is None or int(wval(tcw, "w")) != want_w:
+                E(f"表格第{ri + 1}行单元格宽度与网格不一致")
+            gi += span
+            va = tcpr.find(w("vAlign")) if tcpr is not None else None
+            if wval(va) != "center":
+                E(f"表格第{ri + 1}行单元格未垂直居中")
+            if is_head:
+                shd = tcpr.find(w("shd")) if tcpr is not None else None
+                if shd is None or (wval(shd, "fill") or "").upper() != tb["header_fill"]:
+                    E("表头底色不是 F2F2F2")
+            for p in tc.iter(w("p")):
+                sid = wval(p.find("%s/%s" % (w("pPr"), w("pStyle"))))
+                if sid not in {_sid(s) for s in tb["styles"].values()}:
+                    E(f"表格第{ri + 1}行段落未套用表格文字样式")
+                elif is_head and sid != _sid(tb["styles"]["header"]):
+                    E("表头段落未套用表头样式")
+
+
+# ---------------------------------------------------------------- 入口
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="按总编室标准检查 Word 文档")
+    ap.add_argument("docx")
+    ap.add_argument("--format", action="store_true", help="追加版式断言")
+    ap.add_argument("--json", action="store_true", help="JSON 输出")
+    ap.add_argument("--alias", action="append", default=[], help="旧称=新称")
+    a = ap.parse_args(argv)
+    try:
+        aliases = [tuple(x.split("=", 1)) for x in a.alias if "=" in x]
+        rep = run_text_checks(a.docx, aliases)
+        if a.format:
+            for e in format_errors(a.docx):
+                rep.error(0, "版式不符", "版式", e, "按 references/format-spec.md 修正，或用 build_docx.py 重排")
+    except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError, FileNotFoundError) as ex:
+        print(f"无法读取 {a.docx}：{ex}", file=sys.stderr)
+        return 2
+    order = {"错误": 0, "警告": 1}
+    items = sorted(rep.items, key=lambda i: (order[i["level"]], i["check"]))
+    if a.json:
+        print(json.dumps(items, ensure_ascii=False, indent=1))
+    else:
+        print(f"检查：{a.docx}")
+        for i in items:
+            print(f"[{i['level']}] 检查{i['check']}·{i['type']} | {i['where']} | {i['snippet']} | {i['advice']}")
+        n_err = len(rep.errors)
+        print(f"合计：错误 {n_err} 条，警告 {len(items) - n_err} 条")
+    return 1 if rep.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
