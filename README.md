@@ -27,7 +27,9 @@ Claude Code 插件：按《总编室Word文档写作与排版标准》生成、�
 - “根据这些要点生成一份操作手册 Word，序号 1，版本 V6”
 - “检查这个 Word 是否符合总编室标准”
 
-拿到文件后在 Word 中全选按 F9，选“更新整个目录”生成页码。
+- “生成 Word，关键数据加粗”（加粗与章节标题同值的数据；不使用彩色，标准规定强调只用加粗）
+
+正文估算 5 页以上自动配目录，目录已预填一、二级标题；拿到文件后在 Word 中全选按 F9，选“更新整个目录”生成页码。
 
 ## 目录结构
 
@@ -40,7 +42,7 @@ skills/word-standard-format/
     ├── format-spec.md           版式参数（JSON 块为唯一数值来源）
     ├── text-rules.md            文字规则与错别字、称谓词表
     └── source-standard.docx     标准原件（公开版）
-tests/run_acceptance.py          三项验收
+tests/run_acceptance.py          四项验收
 ```
 
 ## 维护
@@ -51,4 +53,4 @@ tests/run_acceptance.py          三项验收
 python3 tests/run_acceptance.py
 ```
 
-三项（回归重排标准原件、脏稿十项检查、10 页以上长文）全部通过后再提交，并在 `.claude-plugin/plugin.json` 中递增版本号。
+四项（回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录与关键数据选项）全部通过后再提交，并在 `.claude-plugin/plugin.json` 中递增版本号。

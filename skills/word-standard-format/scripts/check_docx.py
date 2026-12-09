@@ -17,6 +17,7 @@
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -74,6 +75,7 @@ def wval(el, attr="val"):
 CJK = "\u3400-\u4dbf\u4e00-\u9fff"
 CN_PUNCT = "，。；：？！、（）《》“”‘’【】——…"
 EMPTY_HINT = "删除空段落，间距用段落设置控制"
+BOLD_CHAR_STYLES = {"WSFKeyData", "Strong"}  # 仅加粗的字符样式，读取时视同加粗
 
 
 # ---------------------------------------------------------------- 参数读取
@@ -109,6 +111,8 @@ def extract(p_el):
         rpr = r.find(w("rPr"))
         if rpr is None:
             return False
+        if wval(rpr.find(w("rStyle"))) in BOLD_CHAR_STYLES:
+            return True
         b = rpr.find(w("b"))
         return b is not None and wval(b) not in ("0", "false", "off")
 
@@ -160,6 +164,32 @@ def _in_fallback(el):
 
 def plain(p_el):
     return extract(p_el)["text"]
+
+
+def estimate_pages(doc, spec=None):
+    """不渲染，粗估正文页数（仅用于判断是否配目录）：从第一个标题起，段落按字数折行，
+    表格按行数、图片按高度折算行数。参数取自 format-spec.md 的 page_estimate。"""
+    spec = spec or load_spec()
+    pe, pg = spec["page_estimate"], spec["page"]
+    line_twips = (pg["height"] - pg["top"] - pg["bottom"]) / pe["lines_per_page"]
+    blocks = list(doc.blocks())
+    started = not any(k == "p" and doc.heading_level(el) for k, el in blocks)
+    lines = 0.0
+    for kind, el in blocks:
+        if kind == "tbl":
+            if started:
+                lines += len(el.findall(w("tr"))) * pe["table_row_lines"]
+            continue
+        if not started and doc.heading_level(el):
+            started = True
+        if not started or el in doc.toc_paras:
+            continue
+        t = extract(el)["text"].strip()
+        if t:
+            lines += math.ceil((len(t) + 2) / pe["chars_per_line"])
+        for e in el.iter("{%s}extent" % WP_NS):
+            lines += int(e.get("cy")) / 635 / line_twips
+    return lines / pe["lines_per_page"]
 
 
 # ---------------------------------------------------------------- 文档读取
@@ -611,6 +641,7 @@ def check_headings(doc, units, rep):  # 检查 5
             last = u.level
             if re.match(r"^\d+(\.\d+)*\.?\s+\S", t) or re.match(r"^\d+(\.\d+)*、", t):
                 rep.error(5, "标题编号格式", u.where, t[:30], "编号与标题文字紧接，不加空格、不加顿号（2.3（三））")
+            check_number_glue(u, t, rep)
             continue
         if u.is_caption:
             continue
@@ -620,25 +651,49 @@ def check_headings(doc, units, rep):  # 检查 5
             rep.warn(5, "疑似手工标题", u.where, t[:30], "若为标题，套用标题样式；若为强调，保持正文样式")
 
 
-def check_toc(doc, units, rep):  # 检查 6
+def check_number_glue(u, t, rep):
+    """编号后紧跟英文字母或数字（如“2.4iOS端”“3.2027年”），读起来粘连。标准不许加空格，只能改写标题。"""
+    if u.level == 1:
+        m = re.match(r"^(\d+\.)([A-Za-z]+|\d+)", t)
+    else:
+        m = re.match(r"^(\d+(?:\.\d+){%d})([A-Za-z]+)" % (u.level - 1), t)
+    if not m:
+        return
+    num, nxt = m.group(1), m.group(2)
+    what = "数字" if nxt[0].isdigit() else "英文字母"
+    advice = (f"编号“{num}”后紧跟{what}，易读成“{num}{nxt}”；标准不许在编号后加空格（2.3（三）、3.3（一）），"
+              f"请改写标题，让编号后先接中文，如把“{nxt}”移到中文词之后")
+    if u.level == 1 and "工作目标和目标实施计划" in t and "下一年度" not in t:
+        advice += "；年终总结第三部分按4.1（一）固定写作“下一年度工作目标和目标实施计划”"
+    rep.warn(5, "编号粘连", u.where, t[:30], advice)
+
+
+def check_toc(doc, units, rep, spec=None):  # 检查 6
+    spec = spec or load_spec()
     instrs = doc.toc_instrs()
-    body_chars = sum(len(u.text) for u in units)
     if not instrs:
-        if body_chars > 3300:
-            rep.error(6, "缺少目录", "全文", f"正文约{body_chars}字", "正文5页以上须插入Word自动目录（2.2（三）、（六））")
+        pages = estimate_pages(doc, spec)
+        if pages >= spec["toc_min_pages"]:
+            rep.error(6, "缺少目录", "全文", f"正文估算约{pages:.0f}页",
+                      f"正文{spec['toc_min_pages']}页以上须插入Word自动目录（2.2（三）、（六））")
         return
     if not re.search(r'\\o\s+"1-2"', instrs[0]):
         rep.error(6, "目录级别", "目录域", instrs[0].strip(), '目录只显示一、二级标题：TOC \\o "1-2" \\h \\z \\u')
-    entries = []
+    entries, no_page = [], 0
     for p in doc.body.iter(w("p")):
         if p in doc.toc_paras:
             t = plain(p)
             if "\t" in t:
-                entries.append(re.sub(r"\s+$", "", t.rsplit("\t", 1)[0]).strip())
+                head, page = t.rsplit("\t", 1)
+                entries.append(re.sub(r"\s+$", "", head).strip())
+                no_page += not page.strip()
     heads = [u.text.strip() for u in units if u.kind == "p" and 1 <= u.level <= 2]
+    update = "在Word中全选后按F9，选择“更新整个目录”，再核对页码"
     if not entries:
-        rep.warn(6, "目录未更新", "目录域", "目录尚无条目", "在Word中全选后按F9，选择“更新整个目录”，再核对页码")
+        rep.warn(6, "目录未更新", "目录域", "目录尚无条目", update)
         return
+    if no_page:
+        rep.warn(6, "目录未更新", "目录域", f"{no_page}条目录尚无页码", update)
     for h in heads:
         if h not in entries:
             rep.error(6, "目录漏章", "目录域", h[:30], "正文标题不在目录中，更新目录或改为标题样式")
@@ -962,7 +1017,9 @@ def format_errors(path, spec=None):
     # 目录域
     instrs = d.toc_instrs()
     if not instrs:
-        E("缺少 TOC 域")
+        pages = estimate_pages(d, spec)
+        if pages >= spec["toc_min_pages"]:
+            E(f"正文估算约{pages:.0f}页，缺少 TOC 域（2.2（六））")
     else:
         if instrs[0].strip() != spec["toc_instr"]:
             E(f"TOC 域代码为 {instrs[0].strip()}，应为 {spec['toc_instr']}")
@@ -1019,6 +1076,12 @@ def format_errors(path, spec=None):
     for ext in d.body.iter("{%s}extent" % WP_NS):
         if int(ext.get("cx")) > max_emu + 1:
             E(f"图片宽度 {int(ext.get('cx')) / 360000:.2f}厘米 超出版心")
+    kd = d.style_el(_sid(spec["key_data"]["style"]))
+    if kd is not None:
+        kr = kd.find(w("rPr"))
+        kids = {etree.QName(ch).localname for ch in kr} if kr is not None else set()
+        if not {"b"} <= kids or kids - {"b", "bCs"}:
+            E("关键数据字符样式只应设置加粗")
     # 颜色
     for c in d.body.iter(w("color")):
         if (wval(c) or "").upper() not in ("000000", "AUTO"):

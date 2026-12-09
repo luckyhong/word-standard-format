@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""三项验收：回归重排标准原件、脏稿十项检查、10 页以上长文。修改参数或脚本后在仓库根目录运行：
+"""四项验收：回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录与关键数据选项。修改参数或脚本后在仓库根目录运行：
 
     python3 tests/run_acceptance.py
 
@@ -239,6 +239,8 @@ def test_long(tmp):
         for e in el.iter("{%s}extent" % ck.WP_NS):
             lines += int(e.get("cy")) / 12700 / 28
     assert levels == {1: 9, 2: 24, 3: 8}, f"标题数量不对：{levels}"
+    entries = [ck.plain(p) for p in d.toc_paras if "\t" in ck.plain(p)]
+    assert len(entries) == levels[1] + levels[2], f"目录预填条目 {len(entries)} 条，应为一、二级标题 {levels[1] + levels[2]} 条"
     assert breaks == 0 and empty == 0, f"分页符 {breaks}、空段落 {empty}"
     assert len(d.sections()) == 2, "分节数应为 2"
     pages = lines / 25
@@ -251,11 +253,58 @@ def test_long(tmp):
     return f"约 {pages:.0f} 页（估算）；标题 1/2/3 级 {levels[1]}/{levels[2]}/{levels[3]}；0 分页符、0 空段落；目录页码须在 Word 中更新后核对"
 
 
+# ---------------------------------------------------------------- 4 选项
+def key_runs(path):
+    d = ck.Doc(path)
+    return [r.findtext(w("t")) for r in d.body.iter(w("r"))
+            if ck.wval(r.find("%s/%s" % (w("rPr"), w("rStyle")))) == "WSFKeyData"]
+
+
+@case("短文：目录自动判断、编号粘连、关键数据加粗")
+def test_options(tmp):
+    md = tmp / "短文.md"
+    md.write_text("---\ntitle: 短文测试\nseq: 3\n---\n\n1.本年度工作成果\n\n1.1解决缺陷647项\n\n"
+                  "全年解决缺陷647项，2026年9月上线V2.0版本，覆盖3家企业。\n\n"
+                  "2.工作履职存在的不足和短板问题\n\n2.1iOS端单人负责\n\n进展同步不够及时。\n\n"
+                  "3.2027年工作目标和目标实施计划\n\n按季度推进。\n", encoding="utf-8")
+    out = tmp / "opt_auto"
+    note = build(md, "--out-dir", out)
+    f = next(out.glob("*.docx"))
+    d = ck.Doc(f)
+    assert not d.toc_instrs() and len(d.sections()) == 2, "不足5页时 auto 不应生成目录，且仍为封面、正文两节"
+    assert "不配目录" in note, "应提示未配目录"
+    r = run(SCRIPTS / "check_docx.py", f, "--format", "--json")
+    items = json.loads(r.stdout)
+    assert r.returncode == 0, "短文不配目录不应报错：" + r.stdout[-300:]
+    glue = sorted(i["snippet"][:6] for i in items if i["type"] == "编号粘连")
+    assert glue == ["2.1iOS", "3.2027"], f"编号粘连应命中 2.1iOS、3.2027：{glue}"
+    assert key_runs(f) == [], "默认不应加粗数据"
+
+    out = tmp / "opt_on"
+    build(md, "--out-dir", out, "--toc", "on", "--bold-data", "core")
+    f = next(out.glob("*.docx"))
+    d = ck.Doc(f)
+    entries = [ck.plain(p).split("\t")[0] for p in d.body.iter(w("p")) if p in d.toc_paras and "\t" in ck.plain(p)]
+    assert entries == ["1.本年度工作成果", "1.1解决缺陷647项", "2.工作履职存在的不足和短板问题", "2.1iOS端单人负责",
+                       "3.2027年工作目标和目标实施计划"], f"--toc on 应按顺序预填 5 条一、二级标题：{entries}"
+    r = run(SCRIPTS / "check_docx.py", f, "--format", "--json")
+    items = json.loads(r.stdout)
+    assert r.returncode == 0, "预填目录不应有错误：" + r.stdout[-300:]
+    assert any(i["type"] == "目录未更新" and "页码" in i["snippet"] for i in items), "页码为空应提示目录未更新"
+    assert key_runs(f) == ["647项"], f"core 只应加粗标题中的 647项：{key_runs(f)}"
+
+    out = tmp / "opt_all"
+    build(md, "--out-dir", out, "--bold-data", "all")
+    got = key_runs(next(out.glob("*.docx")))
+    assert got == ["647项", "3家"], f"all 应加粗 647项、3家，不含年份与版本号：{got}"
+    return "短文不配目录且无错误；编号粘连命中 2；预填目录 5 条并提示页码待更新；core/all 加粗 1/2 处"
+
+
 def main():
     keep = "--keep" in sys.argv
     tmp = Path(tempfile.mkdtemp(prefix="wsf-acceptance-"))
     try:
-        for t in (test_regression, test_dirty, test_long):
+        for t in (test_regression, test_dirty, test_long, test_options):
             t(tmp)
     finally:
         if keep:

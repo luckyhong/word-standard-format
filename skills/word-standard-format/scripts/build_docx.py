@@ -69,6 +69,9 @@ class ImageSpec:
         self.content_type, self.ext, self.width_cm = content_type, ext, width_cm
 
 
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
 def segs_of(text):
     return [(text, False)]
 
@@ -149,11 +152,12 @@ def _cell(c):
 
 # ====================================================================== 读取：Markdown / 纯文本
 def heading_level_by_number(t):
-    if re.match(r"^\d+\.\d+\.\d+(?![.\d])", t):
+    # 节号最多两位：“3.2027年工作目标”按一级标题“3.”识别，不当成二级“3.2027”
+    if re.match(r"^\d+\.\d{1,2}\.\d{1,2}(?![.\d])", t):
         return 3
-    if re.match(r"^\d+\.\d+(?![.\d])", t):
+    if re.match(r"^\d+\.\d{1,2}(?![.\d])", t):
         return 2
-    if re.match(r"^(\d+\.(?!\d)|附录[A-Z]|第[一二三四五六七八九十]+章|[一二三四五六七八九十]+、)", t):
+    if re.match(r"^(\d+\.(?!\d{1,2}(?!\d))|附录[A-Z]|第[一二三四五六七八九十]+章|[一二三四五六七八九十]+、)", t):
         return 1
     return 0
 
@@ -636,6 +640,11 @@ class Writer:
         sub(mar, "left", w=tb["cell_margin_lr"], type="dxa")
         sub(mar, "right", w=tb["cell_margin_lr"], type="dxa")
 
+        kd = self._style(sid(s["key_data"]["style"]), s["key_data"]["style"], stype="character", based=None, ui=22)
+        r = sub(kd, "rPr")
+        sub(r, "b")
+        sub(r, "bCs")
+
         for key, style_id in (("header", "Header"), ("footer", "Footer")):
             hf = s[key]
             st = self._style(style_id, style_id.lower(), ui=99, semi=True)
@@ -670,41 +679,58 @@ class Writer:
 
     # --- 段落
     def para(self, style_id, segs=None):
+        """segs 元素为 (文字, 是否加粗) 或 (文字, 是否加粗, 字符样式ID)。"""
         p = self.doc.add_paragraph()
         p._p.get_or_add_pPr().style = style_id
-        for text, bold in segs or []:
+        for seg in segs or []:
+            text, bold = seg[0], seg[1]
             if not text:
                 continue
             r = p.add_run(text)
-            if bold:
+            if len(seg) > 2 and seg[2]:
+                sub(r._r.get_or_add_rPr(), "rStyle", val=seg[2])
+            elif bold:
                 r.bold = True
         return p
 
     def cover(self, cover):
+        last = None
         for cv in self.spec["cover"]:
             text = cover.get(cv["key"])
             if text:
-                self.para(sid(cv["style"]), segs_of(text))
+                last = self.para(sid(cv["style"]), segs_of(text))
+        return last
 
-    def toc(self):
+    def toc(self, entries=()):
+        """目录标题＋TOC 域。域结果预填一、二级标题文字和制表位（页码留空），
+        打开 Word 更新域后生成页码与超链接；没有标题时写占位提示。返回目录最后一段。"""
         tt = self.spec["toc_title"]
         self.para(sid(tt["style"]), segs_of(tt["text"]))
-        p = self.para(self.spec["toc1"]["style_id"])
-        def fld(kind, dirty=False):
-            r = sub(p._p, "r")
-            fc = sub(r, "fldChar", fldCharType=kind)
-            if dirty:
-                fc.set(w("dirty"), "true")
-        fld("begin", True)
-        r = sub(p._p, "r")
-        it = sub(r, "instrText")
-        it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        it.text = " %s " % self.spec["toc_instr"]
-        fld("separate")
-        r = sub(p._p, "r")
-        sub(r, "t").text = self.spec["toc_placeholder"]
-        fld("end")
-        return p
+        styles = {1: self.spec["toc1"]["style_id"], 2: self.spec["toc2"]["style_id"]}
+        items = list(entries) or [(1, None)]
+        paras = []
+        for i, (lv, text) in enumerate(items):
+            p = self.para(styles[lv])
+            if i == 0:
+                self._fld(p, "begin", dirty=True)
+                it = sub(sub(p._p, "r"), "instrText")
+                it.set(XML_SPACE, "preserve")
+                it.text = " %s " % self.spec["toc_instr"]
+                self._fld(p, "separate")
+            t = sub(sub(p._p, "r"), "t")
+            t.set(XML_SPACE, "preserve")
+            t.text = self.spec["toc_placeholder"] if text is None else text
+            if text is not None:
+                sub(sub(p._p, "r"), "tab")
+            paras.append(p)
+        self._fld(paras[-1], "end")
+        return paras[-1]
+
+    @staticmethod
+    def _fld(p, kind, dirty=False):
+        fc = sub(sub(p._p, "r"), "fldChar", fldCharType=kind)
+        if dirty:
+            fc.set(w("dirty"), "true")
 
     def image(self, im, style_id=None, max_emu=None):
         p = self.para(style_id or sid(self.spec["image"]["style"]))
@@ -876,7 +902,7 @@ class Writer:
                 sub(r, "fldChar", fldCharType=kind)
             elif kind is None:
                 it = sub(r, "instrText")
-                it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                it.set(XML_SPACE, "preserve")
                 it.text = " %s " % s["footer"]["field"]
             else:
                 sub(r, "t").text = kind
@@ -893,14 +919,70 @@ class Writer:
             sp2.append(pn)
 
 
-def render(spec, cover, blocks, image_width_cm=None):
+# ---------------------------------------------------------------------- 关键数据
+def _key_data_re(spec):
+    units = "|".join(re.escape(u) for u in sorted(spec["key_data"]["units"], key=len, reverse=True))
+    return re.compile(r"(?<![A-Za-z0-9.第])(\d+(?:\.\d+)?)((?:多|余)?(?:[万亿])?(?:%s)?)" % units)
+
+
+NOT_DATA_AFTER = "年月日号时点版级期"
+
+
+def data_numbers(text, kd_re):
+    """标题中的数据值（去掉标题编号，跳过日期、版本号）。"""
+    text = re.sub(r"^(\d+(?:\.\d+)*\.?|附录[A-Z]\s*)", "", text)
+    out = set()
+    for m in kd_re.finditer(text):
+        after = text[m.end():m.end() + 1]
+        if not m.group(2) and after and after in NOT_DATA_AFTER:
+            continue
+        if m.start() and text[m.start() - 1] in "Vv":
+            continue
+        out.add(m.group(1))
+    return out
+
+
+def mark_key_data(segs, kd_re, style_id, mode, nums):
+    """把正文中的数据拆成独立片段并标记字符样式。core：只标与所在章节标题同值的数据；all：全部“数字＋单位”。"""
+    out, n = [], 0
+    for seg in segs:
+        text, bold = seg[0], seg[1]
+        if bold or not text:
+            out.append(seg)
+            continue
+        pos = 0
+        for m in kd_re.finditer(text):
+            after = text[m.end():m.end() + 1]
+            has_unit = bool(m.group(2))
+            if not has_unit and after and (after in NOT_DATA_AFTER or after.isdigit()):
+                continue
+            if mode == "all" and not has_unit:
+                continue
+            if mode == "core" and m.group(1) not in nums:
+                continue
+            if m.start() > pos:
+                out.append((text[pos:m.start()], False))
+            out.append((m.group(0), False, style_id))
+            n += 1
+            pos = m.end()
+        if pos < len(text):
+            out.append((text[pos:], False))
+    return out, n
+
+
+def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off"):
+    """返回 (Document, 统计)。toc=False 时封面后直接分节进入正文。"""
     wr = Writer(spec, image_width_cm)
     full_cover = dict(spec["cover_defaults"])
     full_cover.update({k: v for k, v in cover.items() if v})
     if not full_cover.get("title"):
         raise BuildError("缺少文档名称：用 --title、JSON 的 cover.title 或 front matter 的 title 指定")
-    wr.cover(full_cover)
-    wr.finish_sections(wr.toc())
+    last_cover = wr.cover(full_cover)
+    entries = [(b["level"], seg_text(b["segs"])) for b in blocks if b["t"] == "h" and b["level"] <= 2]
+    wr.finish_sections(wr.toc(entries) if toc else last_cover)
+    stats = {"toc_entries": len(entries) if toc else 0, "key_data": 0}
+    kd_re, kd_style = _key_data_re(spec), sid(spec["key_data"]["style"])
+    head_nums = {}
     after_table = False
     for b in blocks:
         t = b["t"]
@@ -910,9 +992,17 @@ def render(spec, cover, blocks, image_width_cm=None):
             continue
         if t == "h":
             # 标题字形完全由标题样式决定，不保留手工加粗
-            p = wr.para(spec["headings"][str(b["level"])]["style_id"], [(seg_text(b["segs"]), False)])
+            text = seg_text(b["segs"])
+            head_nums = {lv: v for lv, v in head_nums.items() if lv < b["level"]}
+            head_nums[b["level"]] = data_numbers(text, kd_re)
+            p = wr.para(spec["headings"][str(b["level"])]["style_id"], [(text, False)])
         elif t == "p":
-            p = wr.para(sid(spec["body_after_table"]["style"]) if after_table else "Normal", b["segs"])
+            segs = b["segs"]
+            if bold_data != "off":
+                nums = set().union(*head_nums.values()) if head_nums else set()
+                segs, n = mark_key_data(segs, kd_re, kd_style, bold_data, nums)
+                stats["key_data"] += n
+            p = wr.para(sid(spec["body_after_table"]["style"]) if after_table else "Normal", segs)
             after_table = False
             continue
         elif t == "cap":
@@ -930,7 +1020,7 @@ def render(spec, cover, blocks, image_width_cm=None):
             p._p.get_or_add_pPr().append(sp)
         after_table = False
     wr.headers()
-    return wr.doc
+    return wr.doc, stats
 
 
 # ====================================================================== 命名、落盘、自检
@@ -991,6 +1081,10 @@ def main(argv=None):
     ap.add_argument("--version", help="迭代版本号，给出则按“-YYMMDD-V版本号”命名")
     ap.add_argument("--date", help="日期 YYYY-MM-DD，默认今天")
     ap.add_argument("--image-width-cm", type=float, help="同类图片统一宽度（厘米），不超过版心")
+    ap.add_argument("--toc", choices=("auto", "on", "off"),
+                    help="目录：auto（默认）按估算页数判断，5页以上必配；on 强制生成；off 不生成")
+    ap.add_argument("--bold-data", choices=("off", "core", "all"),
+                    help="关键数据加粗：off（默认）；core 只加粗与章节标题同值的数据；all 加粗全部“数字＋单位”")
     a = ap.parse_args(argv)
 
     spec = ck.load_spec()
@@ -1018,7 +1112,11 @@ def main(argv=None):
         date = dt.date.fromisoformat(a.date or meta.get("date") or dt.date.today().isoformat())
         if not cover.get("date"):
             cover["date"] = f"{date.year}年{date.month}月{date.day}日"
-        doc = render(spec, cover, blocks, a.image_width_cm)
+        toc_mode = a.toc or meta.get("toc") or "auto"
+        bold_mode = a.bold_data or meta.get("bold_data") or "off"
+        if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all"):
+            raise BuildError(f"toc 只能是 auto/on/off，bold_data 只能是 off/core/all：{toc_mode}/{bold_mode}")
+        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode)
         title = cover.get("title")
         name = output_name(spec, title, seq, version, date)
         if not seq:
@@ -1030,6 +1128,22 @@ def main(argv=None):
         os.close(fd)
         try:
             doc.save(tmp)
+            est = ck.Doc(tmp)
+            pages = ck.estimate_pages(est, spec)
+            est.z.close()
+            need = spec["toc_min_pages"]
+            if toc_mode == "auto" and pages < need - spec["page_estimate"]["toc_auto_margin"]:
+                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode)
+                doc.save(tmp)
+                notes.append(f"正文估算约{pages:.1f}页，不足{need}页，不配目录（2.2（六））；需要目录时加 --toc on")
+            elif toc_mode == "off" and pages >= need:
+                raise BuildError(f"正文估算约{pages:.1f}页，标准 2.2（六）要求{need}页以上配目录，不能用 --toc off")
+            elif toc_mode != "off":
+                notes.append(f"正文估算约{pages:.1f}页，已生成目录：预填{stats['toc_entries']}条一、二级标题，"
+                             "页码在 Word 中全选按 F9、选“更新整个目录”后生成")
+            if bold_mode != "off":
+                how = "与章节标题同值的数据" if bold_mode == "core" else "全部“数字＋单位”"
+                notes.append(f"关键数据加粗 {stats['key_data']} 处（{how}，字符样式 {spec['key_data']['style']}）")
             errs = ck.format_errors(tmp, spec)
             if ext == ".docx":
                 errs += preserve_errors(src, tmp, detected_cover + [v for v in cover.values() if v]
@@ -1053,7 +1167,7 @@ def main(argv=None):
     n_i = sum(1 for b in blocks if b["t"] == "img")
     n_t = sum(1 for b in blocks if b["t"] == "tbl")
     print(f"  · 标题 {n_h} 个，图片 {n_i} 张，表格 {n_t} 张；版式自检通过")
-    print("  · 打开 Word 时选择更新域，目录即生成页码；文字质量请再运行 check_docx.py")
+    print("  · 文字质量请再运行 check_docx.py")
     return 0
 
 

@@ -39,6 +39,9 @@
 | 目录域 | `TOC \o "1-2" \h \z \u`，fldChar begin 带 dirty；settings 加 updateFields | 【实】【文】 |
 | 目录条目 toc 1 | 仿宋_GB2312，16 磅，不加粗，1.5 倍，段前 0.5 行，顶格，右对齐制表位 9412 点状前导符 | 【文】2.2（三）＋【定】8 |
 | 目录条目 toc 2 | 同 toc 1，左缩进 2 字符 | 【定】8 |
+| 是否配目录 | 估算正文 ≥ `toc_min_pages`（5）页必须配目录；`--toc auto`（默认）在估算 ≥ 5−`toc_auto_margin` 页时生成，低于时不配（封面后直接正文）；`--toc on/off` 强制 | 【文】2.2（六）＋估算余量 |
+| 预填条目 | 目录域结果预先写入一、二级标题文字＋制表位，页码留空，打开 Word 更新域后生成页码与超链接；无标题时写 `toc_placeholder` | 【文】2.2（三）（四） |
+| 页数估算 | 不渲染：从第一个标题起，段落按 `chars_per_line` 字折行，表格每行 `table_row_lines` 行，图片按高度折行，`lines_per_page` 行/页；仅用于判断是否配目录 | 估算，非条文 |
 
 ## 标题（均基于内置 heading 1/2/3，样式内设置，不逐段手工格式）
 
@@ -70,6 +73,10 @@
 ## 颜色
 
 文字一律 000000；唯一底色为表头 F2F2F2；样式中不得保留主题色（4F81BD 等）与主题字体属性（asciiTheme/eastAsiaTheme 等）。【实】【文】2.7
+
+## 关键数据加粗（可选，默认关闭）
+
+强调只用加粗、不用彩色（2.7（一））。`--bold-data core` 只加粗正文中与所在章节标题同值的数据（标题即本节核心指标）；`--bold-data all` 加粗正文中全部“数字＋单位/百分号”。日期（年月日）、版本号（V、版）、序数（第N）不加粗；只作用于正文段落，不作用于标题、图注、表格。用字符样式 `WSF Key Data`（仅加粗）实现，不逐段手工设格式。单位表见 JSON `key_data.units`。
 
 ## 文件命名（条文 3.5，【定】10）
 
@@ -120,6 +127,9 @@
     "styles": {"header": "WSF Table Header", "left": "WSF Table Text", "right": "WSF Table Number", "center": "WSF Table Center"},
     "short_value_max_chars": 4
   },
+  "toc_min_pages": 5,
+  "page_estimate": {"chars_per_line": 29, "lines_per_page": 25, "table_row_lines": 1.3, "toc_auto_margin": 1},
+  "key_data": {"style": "WSF Key Data", "units": ["万元", "亿元", "人日", "人天", "工日", "小时", "分钟", "%", "‰", "倍", "项", "个", "处", "次", "人", "名", "门", "家", "篇", "条", "款", "套", "台", "份", "例", "场", "页", "张", "位", "批", "轮", "万", "亿", "元", "天", "周", "秒"]},
   "naming": {"versioned": "{seq}. {title}-{yymmdd}-V{version}.docx", "article": "{seq}. {month}月{day}日-{title}.docx"}
 }
 ```
