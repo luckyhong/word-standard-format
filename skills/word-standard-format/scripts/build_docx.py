@@ -874,7 +874,8 @@ class Writer:
         self.body.remove(holder)
         return anchor
 
-    def headers(self):
+    def headers(self, show_header=True):
+        """show_header=False：委托人要求不显示页眉电话（1.3（一）），页眉段落保留样式但不写文字。"""
         s = self.spec
         s1, s2 = self.doc.sections[0], self.doc.sections[1]
         s1.different_first_page_header_footer = True
@@ -884,7 +885,8 @@ class Writer:
             h.is_linked_to_previous = False
             p = h.paragraphs[0]
             p._p.get_or_add_pPr().style = "Header"
-            p.add_run(s["header"]["text"])
+            if show_header:
+                p.add_run(s["header"]["text"])
         # 第1节：首页（封面）页眉页脚为空，目录页不编页码
         s1.first_page_header.is_linked_to_previous = False
         s1.first_page_header.paragraphs[0]._p.get_or_add_pPr().style = "Header"
@@ -970,7 +972,7 @@ def mark_key_data(segs, kd_re, style_id, mode, nums):
     return out, n
 
 
-def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off"):
+def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", show_header=True):
     """返回 (Document, 统计)。toc=False 时封面后直接分节进入正文。"""
     wr = Writer(spec, image_width_cm)
     full_cover = dict(spec["cover_defaults"])
@@ -1019,7 +1021,7 @@ def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off"):
             sp.set(w("beforeLines"), str(spec["body_after_table"]["before_lines"]))
             p._p.get_or_add_pPr().append(sp)
         after_table = False
-    wr.headers()
+    wr.headers(show_header)
     return wr.doc, stats
 
 
@@ -1085,6 +1087,8 @@ def main(argv=None):
                     help="目录：auto（默认）按估算页数判断，5页以上必配；on 强制生成；off 不生成")
     ap.add_argument("--bold-data", choices=("off", "core", "all"),
                     help="关键数据加粗：off（默认）；core 只加粗与章节标题同值的数据；all 加粗全部“数字＋单位”")
+    ap.add_argument("--no-header", action="store_true",
+                    help="不显示页眉电话（委托人特别要求，1.3（一））；默认按 2.1（三）显示")
     a = ap.parse_args(argv)
 
     spec = ck.load_spec()
@@ -1116,7 +1120,8 @@ def main(argv=None):
         bold_mode = a.bold_data or meta.get("bold_data") or "off"
         if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all"):
             raise BuildError(f"toc 只能是 auto/on/off，bold_data 只能是 off/core/all：{toc_mode}/{bold_mode}")
-        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode)
+        show_header = not a.no_header and meta.get("header", True) is not False
+        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode, show_header)
         title = cover.get("title")
         name = output_name(spec, title, seq, version, date)
         if not seq:
@@ -1133,7 +1138,7 @@ def main(argv=None):
             est.z.close()
             need = spec["toc_min_pages"]
             if toc_mode == "auto" and pages < need - spec["page_estimate"]["toc_auto_margin"]:
-                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode)
+                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header)
                 doc.save(tmp)
                 notes.append(f"正文估算约{pages:.1f}页，不足{need}页，不配目录（2.2（六））；需要目录时加 --toc on")
             elif toc_mode == "off" and pages >= need:
@@ -1144,7 +1149,9 @@ def main(argv=None):
             if bold_mode != "off":
                 how = "与章节标题同值的数据" if bold_mode == "core" else "全部“数字＋单位”"
                 notes.append(f"关键数据加粗 {stats['key_data']} 处（{how}，字符样式 {spec['key_data']['style']}）")
-            errs = ck.format_errors(tmp, spec)
+            if not show_header:
+                notes.append("按委托人要求不显示页眉电话（1.3（一））；检查时加 --no-header")
+            errs = ck.format_errors(tmp, spec, header=show_header)
             if ext == ".docx":
                 errs += preserve_errors(src, tmp, detected_cover + [v for v in cover.values() if v]
                                         + list(spec["cover_defaults"].values()))

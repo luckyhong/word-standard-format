@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""四项验收：回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录与关键数据选项。修改参数或脚本后在仓库根目录运行：
+"""四项验收：回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录、关键数据与页眉选项。修改参数或脚本后在仓库根目录运行：
 
     python3 tests/run_acceptance.py
 
@@ -260,7 +260,7 @@ def key_runs(path):
             if ck.wval(r.find("%s/%s" % (w("rPr"), w("rStyle")))) == "WSFKeyData"]
 
 
-@case("短文：目录自动判断、编号粘连、关键数据加粗")
+@case("短文：目录自动判断、编号粘连、关键数据加粗、页眉开关")
 def test_options(tmp):
     md = tmp / "短文.md"
     md.write_text("---\ntitle: 短文测试\nseq: 3\n---\n\n1.本年度工作成果\n\n1.1解决缺陷647项\n\n"
@@ -297,7 +297,19 @@ def test_options(tmp):
     build(md, "--out-dir", out, "--bold-data", "all")
     got = key_runs(next(out.glob("*.docx")))
     assert got == ["647项", "3家"], f"all 应加粗 647项、3家，不含年份与版本号：{got}"
-    return "短文不配目录且无错误；编号粘连命中 2；预填目录 5 条并提示页码待更新；core/all 加粗 1/2 处"
+
+    out = tmp / "opt_nohdr"
+    note = build(md, "--out-dir", out, "--no-header")
+    f = next(out.glob("*.docx"))
+    assert "不显示页眉电话" in note, "应提示已按要求去掉页眉电话"
+    assert not any("400-900" in ck.plain(p) for p in ck.Doc(f).body.iter(w("p"))), "正文不应出现电话"
+    strict = run(SCRIPTS / "check_docx.py", f, "--format")
+    loose = run(SCRIPTS / "check_docx.py", f, "--format", "--no-header")
+    assert strict.returncode == 1 and "页眉文字应为" in strict.stdout, "默认检查应指出缺少页眉电话"
+    assert loose.returncode == 0, "加 --no-header 检查应通过：" + loose.stdout[-300:]
+    std = next((tmp / "opt_auto").glob("*.docx"))
+    assert run(SCRIPTS / "check_docx.py", std, "--format", "--no-header").returncode == 1, "有电话的文档加 --no-header 应报错"
+    return "短文不配目录且无错误；编号粘连命中 2；预填目录 5 条并提示页码待更新；core/all 加粗 1/2 处；--no-header 生成与检查一致"
 
 
 def main():

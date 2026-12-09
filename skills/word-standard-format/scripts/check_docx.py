@@ -2,11 +2,12 @@
 """检查 .docx 是否符合《总编室Word文档写作与排版标准》，输出分级问题清单。
 
 用法：
-  check_docx.py 文件.docx [--format] [--json] [--alias 旧称=新称 ...]
+  check_docx.py 文件.docx [--format] [--json] [--alias 旧称=新称 ...] [--no-header]
 
   --format   追加版式断言（页面、样式、域代码、表格、图片），参数取自 references/format-spec.md
   --json     以 JSON 输出问题清单
   --alias    追加需检查的新旧名称对，可多次使用
+  --no-header  委托人要求不显示页眉电话（1.3（一））时使用，--format 改为断言页眉为空
 
 退出码：0 = 无错误（可有警告）；1 = 有错误；2 = 文件无法读取。
 本模块的解析与断言函数同时供 build_docx.py 自检使用。
@@ -875,8 +876,9 @@ def run_text_checks(path, aliases=()):
 
 
 # ---------------------------------------------------------------- 版式断言
-def format_errors(path, spec=None):
-    """对照 format-spec.md 断言版式，返回错误描述列表（空列表 = 合格）。"""
+def format_errors(path, spec=None, header=True):
+    """对照 format-spec.md 断言版式，返回错误描述列表（空列表 = 合格）。
+    header=False：委托人要求不显示页眉电话（1.3（一）），改为断言页眉为空。"""
     spec = spec or load_spec()
     d = Doc(path)
     errs = []
@@ -998,11 +1000,15 @@ def format_errors(path, spec=None):
         h = refs.get((w("headerReference"), "default"))
         f = refs.get((w("footerReference"), "default"))
         if h is None:
-            E("正文节缺少页眉")
+            if header:
+                E("正文节缺少页眉")
         else:
             hx = d.part_xml(h.get("{%s}id" % R_NS))
-            if "".join(hx.itertext()).strip() != hd["text"]:
-                E(f"页眉文字应为“{hd['text']}”")
+            got = "".join(hx.itertext()).strip()
+            if header and got != hd["text"]:
+                E(f"页眉文字应为“{hd['text']}”" + ("（委托人要求不显示时检查加 --no-header）" if not got else ""))
+            elif not header and got:
+                E(f"已指定不显示页眉，页眉仍有文字“{got}”")
             for p in hx.iter(w("p")):
                 if wval(p.find("%s/%s" % (w("pPr"), w("pStyle")))) != "Header":
                     E("页眉段落未套用页眉样式")
@@ -1147,12 +1153,13 @@ def main(argv=None):
     ap.add_argument("--format", action="store_true", help="追加版式断言")
     ap.add_argument("--json", action="store_true", help="JSON 输出")
     ap.add_argument("--alias", action="append", default=[], help="旧称=新称")
+    ap.add_argument("--no-header", action="store_true", help="委托人要求不显示页眉电话时，断言页眉为空")
     a = ap.parse_args(argv)
     try:
         aliases = [tuple(x.split("=", 1)) for x in a.alias if "=" in x]
         rep = run_text_checks(a.docx, aliases)
         if a.format:
-            for e in format_errors(a.docx):
+            for e in format_errors(a.docx, header=not a.no_header):
                 rep.error(0, "版式不符", "版式", e, "按 references/format-spec.md 修正，或用 build_docx.py 重排")
     except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError, FileNotFoundError) as ex:
         print(f"无法读取 {a.docx}：{ex}", file=sys.stderr)
