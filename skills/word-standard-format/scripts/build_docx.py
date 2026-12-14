@@ -1001,13 +1001,36 @@ def mark_key_data(segs, kd_re, style_id, mode, nums):
     return out, n
 
 
-def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", show_header=True):
+def finalize_package(doc, title, author, toc):
+    """交付前清理：文件属性写成本文档的标题、作者和当前时间，去掉 python-docx 模板留下的
+    “python-docx”作者、2013 年时间和缩略图；不配目录时不设 updateFields，免得打开时弹出更新域提示。"""
+    cp = doc.core_properties
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0, tzinfo=None)
+    cp.title = title or ""
+    cp.author = author or ""
+    cp.last_modified_by = author or ""
+    cp.comments = ""
+    cp.subject = cp.keywords = cp.category = ""
+    cp.created = cp.modified = now
+    cp.revision = 1
+    rels = doc.part.package.rels
+    for rid, rel in list(rels.items()):
+        if rel.reltype.endswith("/metadata/thumbnail"):
+            rels.pop(rid)
+    if not toc:
+        st = doc.settings.element
+        for el in st.findall(w("updateFields")):
+            st.remove(el)
+
+
+def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", show_header=True, author=""):
     """返回 (Document, 统计)。toc=False 时封面后直接分节进入正文。"""
     wr = Writer(spec, image_width_cm)
     full_cover = dict(spec["cover_defaults"])
     full_cover.update({k: v for k, v in cover.items() if v})
     if not full_cover.get("title"):
         raise BuildError("缺少文档名称：用 --title、JSON 的 cover.title 或 front matter 的 title 指定")
+    finalize_package(wr.doc, full_cover["title"], author, toc)
     last_cover = wr.cover(full_cover)
     entries = [(b["level"], seg_text(b["segs"])) for b in blocks if b["t"] == "h" and b["level"] <= 2]
     wr.finish_sections(wr.toc(entries) if toc else last_cover)
@@ -1111,6 +1134,7 @@ def main(argv=None):
     ap.add_argument("--seq", help="文件名序号")
     ap.add_argument("--version", help="迭代版本号，给出则按“-YYMMDD-V版本号”命名")
     ap.add_argument("--date", help="日期 YYYY-MM-DD，默认今天")
+    ap.add_argument("--author", help="文件属性中的作者，默认留空；JSON 可写 meta.author")
     ap.add_argument("--image-width-cm", type=float, help="同类图片统一宽度（厘米），不超过版心")
     ap.add_argument("--toc", choices=("auto", "on", "off"),
                     help="目录：auto（默认）按估算页数判断，5页以上必配；on 强制生成；off 不生成")
@@ -1155,7 +1179,8 @@ def main(argv=None):
         if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all"):
             raise BuildError(f"toc 只能是 auto/on/off，bold_data 只能是 off/core/all：{toc_mode}/{bold_mode}")
         show_header = not a.no_header and meta.get("header", True) is not False
-        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode, show_header)
+        author = a.author or meta.get("author") or ""
+        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode, show_header, author)
         title = cover.get("title")
         name = output_name(spec, title, seq, version, date)
         if not seq:
@@ -1172,7 +1197,7 @@ def main(argv=None):
             est.z.close()
             need = spec["toc_min_pages"]
             if toc_mode == "auto" and pages < need - spec["page_estimate"]["toc_auto_margin"]:
-                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header)
+                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header, author)
                 doc.save(tmp)
                 notes.append(f"正文估算约{pages:.1f}页，不足{need}页，不配目录（2.2（六））；需要目录时加 --toc on")
             elif client_no_toc:

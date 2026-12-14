@@ -304,6 +304,13 @@ def test_options(tmp):
     glue = sorted(i["snippet"][:6] for i in items if i["type"] == "编号粘连")
     assert glue == ["2.1iOS", "3.2027"], f"编号粘连应命中 2.1iOS、3.2027：{glue}"
     assert key_runs(f) == [], "默认不应加粗数据"
+    with zipfile.ZipFile(f) as z:
+        core = z.read("docProps/core.xml").decode("utf-8")
+        names = z.namelist()
+        settings = z.read("word/settings.xml").decode("utf-8")
+    assert "python-docx" not in core and "2013-12-23" not in core and "短文测试" in core, "文件属性应为本文档标题和当前时间"
+    assert not any(n.startswith("docProps/thumbnail") for n in names), "不应残留模板缩略图"
+    assert "updateFields" not in settings, "没有目录时不应设置 updateFields（打开会弹提示）"
 
     out = tmp / "opt_on"
     build(md, "--out-dir", out, "--toc", "on", "--bold-data", "core")
@@ -334,7 +341,7 @@ def test_options(tmp):
     assert loose.returncode == 0, "加 --no-header 检查应通过：" + loose.stdout[-300:]
     std = next((tmp / "opt_auto").glob("*.docx"))
     assert run(SCRIPTS / "check_docx.py", std, "--format", "--no-header").returncode == 1, "有电话的文档加 --no-header 应报错"
-    return "短文不配目录且无错误；编号粘连命中 2；预填目录 5 条并提示页码待更新；core/all 加粗 1/2 处；--no-header 生成与检查一致"
+    return "短文不配目录且无错误、文件属性已清理；编号粘连命中 2；预填目录 5 条并提示页码待更新；core/all 加粗 1/2 处；--no-header 生成与检查一致"
 
 
 def main():

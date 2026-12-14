@@ -1066,6 +1066,19 @@ def format_errors(path, spec=None, header=True, toc_required=True):
         if upd is None or not _on(upd):
             E("settings.xml 未设置 updateFields")
 
+    # 文件属性：不留生成工具痕迹
+    names = d.z.namelist()
+    if "docProps/core.xml" in names:
+        core = d.z.read("docProps/core.xml").decode("utf-8", "replace")
+        if "python-docx" in core:
+            E("文件属性仍是 python-docx 默认值（作者或备注为 python-docx），用 build_docx.py 重新生成")
+        if "2013-12-23" in core:
+            E("文件属性的创建时间仍是模板默认的 2013-12-23")
+    if any(n.startswith("docProps/thumbnail") for n in names):
+        E("文件内残留模板缩略图 docProps/thumbnail")
+    if not d.toc_instrs() and d.settings is not None and d.settings.find(w("updateFields")) is not None:
+        E("没有目录却设置了 updateFields，打开文档时会弹出更新域提示")
+
     # 正文段落
     allowed_ppr = {w("pStyle"), w("sectPr"), w("rPr")}
     heading_ids = {h["style_id"] for h in spec["headings"].values()}
