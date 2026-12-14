@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""四项验收：回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录、关键数据与页眉选项。修改参数或脚本后在仓库根目录运行：
+"""四项验收：回归重排标准原件、脏稿十项检查、10 页以上长文（含中文引号字体、委托人要求不配目录）、短文目录、关键数据与页眉选项。修改参数或脚本后在仓库根目录运行：
 
     python3 tests/run_acceptance.py
 
@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -250,7 +251,31 @@ def test_long(tmp):
         cx, cy = int(e.get("cx")), int(e.get("cy"))
         assert cx <= 9412 * 635 + 1, "图片超出版心"
         assert abs(cx / cy - 1600 / 900) < 0.01 or abs(cx / cy - 1.5) < 0.01, "图片宽高比改变"
-    return f"约 {pages:.0f} 页（估算）；标题 1/2/3 级 {levels[1]}/{levels[2]}/{levels[3]}；0 分页符、0 空段落；目录页码须在 Word 中更新后核对"
+    quote_runs = [r for r in d.body.iter(w("r")) if ck.has_cjk_ambiguous("".join(t.text or "" for t in r.iter(w("t"))))]
+    assert quote_runs, "长文应含中文引号"
+    assert all(r.find("%s/%s" % (w("rPr"), w("rFonts"))) is not None
+               and r.find("%s/%s" % (w("rPr"), w("rFonts"))).get(w("hint")) == "eastAsia" for r in quote_runs), \
+        "中文引号所在 run 应标 w:hint=eastAsia，否则按西文字体显示"
+    # 去掉 hint 后应报“标点显示为西文”
+    bare = tmp / "bare_quote.docx"
+    with zipfile.ZipFile(out) as zi, zipfile.ZipFile(bare, "w", zipfile.ZIP_DEFLATED) as zo:
+        for it in zi.infolist():
+            data = zi.read(it.filename)
+            if it.filename == "word/document.xml":
+                data = data.replace(b' w:hint="eastAsia"', b"")
+            zo.writestr(it, data)
+    r = run(SCRIPTS / "check_docx.py", bare, "--json")
+    assert any(i["type"] == "标点显示为西文" for i in json.loads(r.stdout)), "未标 hint 的中文引号应报错"
+
+    # 委托人要求不配目录：10 页以上也可不配，检查加 --no-toc 通过，不加仍报缺少目录
+    nt_dir = tmp / "long_notoc"
+    note = build(src, "--out-dir", nt_dir, "--no-toc")
+    nt = next(nt_dir.glob("*.docx"))
+    assert not ck.Doc(nt).toc_instrs() and "委托人要求不配目录" in note, "--no-toc 应不生成目录并提示"
+    assert run(SCRIPTS / "check_docx.py", nt, "--format", "--no-toc").returncode == 0, "--no-toc 检查应通过"
+    assert run(SCRIPTS / "check_docx.py", nt, "--format").returncode == 1, "不加 --no-toc 应报缺少目录"
+    return (f"约 {pages:.0f} 页（估算）；标题 1/2/3 级 {levels[1]}/{levels[2]}/{levels[3]}；0 分页符、0 空段落；"
+            "中文引号按中文字体；--no-toc 生成与检查一致；目录页码须在 Word 中更新后核对")
 
 
 # ---------------------------------------------------------------- 4 选项

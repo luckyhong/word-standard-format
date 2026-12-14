@@ -2,7 +2,7 @@
 """检查 .docx 是否符合《总编室Word文档写作与排版标准》，输出分级问题清单。
 
 用法：
-  check_docx.py 文件.docx [--format] [--json] [--alias 旧称=新称 ...] [--no-header]
+  check_docx.py 文件.docx [--format] [--json] [--alias 旧称=新称 ...] [--no-header] [--no-toc]
 
   --format   追加版式断言（页面、样式、域代码、表格、图片），参数取自 references/format-spec.md
   --json     以 JSON 输出问题清单
@@ -161,6 +161,14 @@ def extract(p_el):
 
 def _in_fallback(el):
     return any(a.tag == "{%s}Fallback" % MC_NS for a in el.iterancestors())
+
+
+# 中西文共用字符：未标 w:hint="eastAsia" 时 Word/WPS 按西文字体显示，“”会变成半角英文引号的样子
+CJK_AMBIGUOUS = "“”‘’—…·"
+
+
+def has_cjk_ambiguous(text):
+    return any(c in CJK_AMBIGUOUS for c in text or "")
 
 
 def plain(p_el):
@@ -669,12 +677,12 @@ def check_number_glue(u, t, rep):
     rep.warn(5, "编号粘连", u.where, t[:30], advice)
 
 
-def check_toc(doc, units, rep, spec=None):  # 检查 6
+def check_toc(doc, units, rep, spec=None, toc_required=True):  # 检查 6
     spec = spec or load_spec()
     instrs = doc.toc_instrs()
     if not instrs:
         pages = estimate_pages(doc, spec)
-        if pages >= spec["toc_min_pages"]:
+        if toc_required and pages >= spec["toc_min_pages"]:
             rep.error(6, "缺少目录", "全文", f"正文估算约{pages:.0f}页",
                       f"正文{spec['toc_min_pages']}页以上须插入Word自动目录（2.2（三）、（六））")
         return
@@ -857,17 +865,39 @@ def check_typos(units, rules, rep):  # 检查 10
                 rep.warn(10, "占位文字", u.where, snip(u.text, i, i + len(ph)), "交付前补全或删除占位文字（2.8（四））")
 
 
-def run_text_checks(path, aliases=()):
+def check_cjk_punct_font(doc, rep):  # 检查 2（续）
+    """中文引号、破折号、省略号所在 run 须标 w:hint="eastAsia" 或显式指定中文 ascii 字体，
+    否则按西文字体显示，看上去是英文标点（2026-12-14 领导审阅指出）。"""
+    for i, p in enumerate(doc.body.iter(w("p")), 1):
+        if _in_fallback(p):
+            continue
+        for r in p.iter(w("r")):
+            text = "".join(t.text or "" for t in r.iter(w("t")))
+            if not has_cjk_ambiguous(text):
+                continue
+            rf = r.find("%s/%s" % (w("rPr"), w("rFonts")))
+            hint = rf.get(w("hint")) if rf is not None else None
+            ascii_font = rf.get(w("ascii")) if rf is not None else None
+            if hint == "eastAsia" or (ascii_font and re.search(f"[{CJK}]", ascii_font)):
+                continue
+            k = next(j for j, c in enumerate(text) if c in CJK_AMBIGUOUS)
+            rep.error(2, "标点显示为西文", f"第{i}段", snip(text, k, k + 1),
+                      "中文引号、破折号、省略号会按西文字体显示成英文标点；用 build_docx.py 重新生成，"
+                      "或在 Word 中选中该标点改为中文字体（3.1（一））")
+
+
+def run_text_checks(path, aliases=(), toc_required=True):
     doc = Doc(path)
     rules = load_rules()
     rep = Report()
     units = collect_units(doc)
     check_spaces_between(units, rep)
     check_punct(units, rep)
+    check_cjk_punct_font(doc, rep)
     check_space_layout(units, rep)
     check_empty_and_breaks(doc, rep)
     check_headings(doc, units, rep)
-    check_toc(doc, units, rep)
+    check_toc(doc, units, rep, toc_required=toc_required)
     check_captions(units, rep)
     check_terms(units, rules, list(aliases), rep)
     check_counts(units, rep)
@@ -876,7 +906,7 @@ def run_text_checks(path, aliases=()):
 
 
 # ---------------------------------------------------------------- 版式断言
-def format_errors(path, spec=None, header=True):
+def format_errors(path, spec=None, header=True, toc_required=True):
     """对照 format-spec.md 断言版式，返回错误描述列表（空列表 = 合格）。
     header=False：委托人要求不显示页眉电话（1.3（一）），改为断言页眉为空。"""
     spec = spec or load_spec()
@@ -1024,7 +1054,7 @@ def format_errors(path, spec=None, header=True):
     instrs = d.toc_instrs()
     if not instrs:
         pages = estimate_pages(d, spec)
-        if pages >= spec["toc_min_pages"]:
+        if toc_required and pages >= spec["toc_min_pages"]:
             E(f"正文估算约{pages:.0f}页，缺少 TOC 域（2.2（六））")
     else:
         if instrs[0].strip() != spec["toc_instr"]:
@@ -1065,6 +1095,8 @@ def format_errors(path, spec=None, header=True):
             if rpr is None:
                 continue
             for ch in rpr:
+                if ch.tag == w("rFonts") and set(ch.attrib) == {w("hint")}:
+                    continue  # 只标中文共用字符按中文字体显示，不改字体
                 if ch.tag not in (w("b"), w("bCs"), w("i"), w("iCs"), w("noProof"), w("rStyle")):
                     E(f"第{pidx}段有直接字符格式 {etree.QName(ch).localname}")
         if seen_body and el not in d.toc_paras and not info["text"].strip() and not info["images"]:
@@ -1154,12 +1186,13 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="JSON 输出")
     ap.add_argument("--alias", action="append", default=[], help="旧称=新称")
     ap.add_argument("--no-header", action="store_true", help="委托人要求不显示页眉电话时，断言页眉为空")
+    ap.add_argument("--no-toc", action="store_true", help="委托人要求不配目录时，不再按5页规则报缺少目录")
     a = ap.parse_args(argv)
     try:
         aliases = [tuple(x.split("=", 1)) for x in a.alias if "=" in x]
-        rep = run_text_checks(a.docx, aliases)
+        rep = run_text_checks(a.docx, aliases, toc_required=not a.no_toc)
         if a.format:
-            for e in format_errors(a.docx, header=not a.no_header):
+            for e in format_errors(a.docx, header=not a.no_header, toc_required=not a.no_toc):
                 rep.error(0, "版式不符", "版式", e, "按 references/format-spec.md 修正，或用 build_docx.py 重排")
     except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError, FileNotFoundError) as ex:
         print(f"无法读取 {a.docx}：{ex}", file=sys.stderr)

@@ -151,6 +151,32 @@ def _cell(c):
 
 
 # ====================================================================== 读取：Markdown / 纯文本
+def cjk_hint(r_el, text):
+    """“”‘’—…· 是中西文共用字符，Word/WPS 默认按西文字体（Times New Roman）显示成半角英文样式；
+    与 Word 中文输入法的做法一致，在 run 上标 w:hint="eastAsia"，让这些字符按中文字体显示。
+    hint 只作用于共用字符，同一 run 里的字母、数字仍用西文字体。"""
+    if not ck.has_cjk_ambiguous(text):
+        return
+    rpr = r_el.get_or_add_rPr() if hasattr(r_el, "get_or_add_rPr") else _rpr_of(r_el)
+    rf = rpr.find(w("rFonts"))
+    if rf is None:
+        rf = etree.Element(w("rFonts"))
+        rs = rpr.find(w("rStyle"))
+        if rs is not None:
+            rs.addnext(rf)
+        else:
+            rpr.insert(0, rf)
+    rf.set(w("hint"), "eastAsia")
+
+
+def _rpr_of(r_el):
+    rpr = r_el.find(w("rPr"))
+    if rpr is None:
+        rpr = etree.Element(w("rPr"))
+        r_el.insert(0, rpr)
+    return rpr
+
+
 def heading_level_by_number(t):
     # 节号最多两位：“3.2027年工作目标”按一级标题“3.”识别，不当成二级“3.2027”
     if re.match(r"^\d+\.\d{1,2}\.\d{1,2}(?![.\d])", t):
@@ -687,6 +713,7 @@ class Writer:
             if not text:
                 continue
             r = p.add_run(text)
+            cjk_hint(r._r, text)
             if len(seg) > 2 and seg[2]:
                 sub(r._r.get_or_add_rPr(), "rStyle", val=seg[2])
             elif bold:
@@ -717,9 +744,11 @@ class Writer:
                 it.set(XML_SPACE, "preserve")
                 it.text = " %s " % self.spec["toc_instr"]
                 self._fld(p, "separate")
-            t = sub(sub(p._p, "r"), "t")
+            r = sub(p._p, "r")
+            t = sub(r, "t")
             t.set(XML_SPACE, "preserve")
             t.text = self.spec["toc_placeholder"] if text is None else text
+            cjk_hint(r, t.text)
             if text is not None:
                 sub(sub(p._p, "r"), "tab")
             paras.append(p)
@@ -1087,6 +1116,8 @@ def main(argv=None):
                     help="目录：auto（默认）按估算页数判断，5页以上必配；on 强制生成；off 不生成")
     ap.add_argument("--bold-data", choices=("off", "core", "all"),
                     help="关键数据加粗：off（默认）；core 只加粗与章节标题同值的数据；all 加粗全部“数字＋单位”")
+    ap.add_argument("--no-toc", action="store_true",
+                    help="不配目录（委托人特别要求，1.3（一）），不受5页规则限制；JSON 可写 meta.toc=\"none\"")
     ap.add_argument("--no-header", action="store_true",
                     help="不显示页眉电话（委托人特别要求，1.3（一））；默认按 2.1（三）显示")
     a = ap.parse_args(argv)
@@ -1117,6 +1148,9 @@ def main(argv=None):
         if not cover.get("date"):
             cover["date"] = f"{date.year}年{date.month}月{date.day}日"
         toc_mode = a.toc or meta.get("toc") or "auto"
+        client_no_toc = a.no_toc or toc_mode == "none"
+        if client_no_toc:
+            toc_mode = "off"
         bold_mode = a.bold_data or meta.get("bold_data") or "off"
         if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all"):
             raise BuildError(f"toc 只能是 auto/on/off，bold_data 只能是 off/core/all：{toc_mode}/{bold_mode}")
@@ -1141,6 +1175,8 @@ def main(argv=None):
                 doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header)
                 doc.save(tmp)
                 notes.append(f"正文估算约{pages:.1f}页，不足{need}页，不配目录（2.2（六））；需要目录时加 --toc on")
+            elif client_no_toc:
+                notes.append(f"正文估算约{pages:.1f}页，按委托人要求不配目录（1.3（一））；检查时加 --no-toc")
             elif toc_mode == "off" and pages >= need:
                 raise BuildError(f"正文估算约{pages:.1f}页，标准 2.2（六）要求{need}页以上配目录，不能用 --toc off")
             elif toc_mode != "off":
@@ -1151,7 +1187,7 @@ def main(argv=None):
                 notes.append(f"关键数据加粗 {stats['key_data']} 处（{how}，字符样式 {spec['key_data']['style']}）")
             if not show_header:
                 notes.append("按委托人要求不显示页眉电话（1.3（一））；检查时加 --no-header")
-            errs = ck.format_errors(tmp, spec, header=show_header)
+            errs = ck.format_errors(tmp, spec, header=show_header, toc_required=not client_no_toc)
             if ext == ".docx":
                 errs += preserve_errors(src, tmp, detected_cover + [v for v in cover.values() if v]
                                         + list(spec["cover_defaults"].values()))
