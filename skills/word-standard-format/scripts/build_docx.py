@@ -169,6 +169,34 @@ def cjk_hint(r_el, text):
     rf.set(w("hint"), "eastAsia")
 
 
+NOBREAK_HYPHEN_RE = re.compile(r"(?<=[A-Za-z0-9])-(?=[A-Za-z0-9])")
+
+
+def nobreak_hyphens(r_el):
+    """字母、数字之间的连字符（如 Objective-C、2026-12-14）换成 Word 的不间断连字符 w:noBreakHyphen，
+    避免在行尾折成“Objective-”和“C”两行；显示和复制出来仍是“-”。"""
+    for t in list(r_el.findall(w("t"))):
+        text = t.text or ""
+        parts = NOBREAK_HYPHEN_RE.split(text)
+        if len(parts) == 1:
+            continue
+        anchor = t
+        t.text = parts[0]
+        t.set(XML_SPACE, "preserve")
+        for part in parts[1:]:
+            hy = etree.Element(w("noBreakHyphen"))
+            anchor.addnext(hy)
+            anchor = hy
+            if part:
+                nt = etree.Element(w("t"))
+                nt.set(XML_SPACE, "preserve")
+                nt.text = part
+                anchor.addnext(nt)
+                anchor = nt
+        if not parts[0]:
+            r_el.remove(t)
+
+
 def _rpr_of(r_el):
     rpr = r_el.find(w("rPr"))
     if rpr is None:
@@ -714,6 +742,7 @@ class Writer:
                 continue
             r = p.add_run(text)
             cjk_hint(r._r, text)
+            nobreak_hyphens(r._r)
             if len(seg) > 2 and seg[2]:
                 sub(r._r.get_or_add_rPr(), "rStyle", val=seg[2])
             elif bold:

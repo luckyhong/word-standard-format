@@ -209,6 +209,7 @@ def test_long(tmp):
             body.append({"type": "table", "caption": f"{c}字段说明", "header": ["字段", "说明", "数量", "更新日期"],
                          "rows": [[f"字段{n}", f"{c}的第{n}个字段，填写时与OA名称保持一致", str(n * 12), f"2026.12.{n}"] for n in range(1, 9)]})
             body.append({"type": "paragraph", "text": f"上表列出了{c}的主要字段，填写完成后点击保存。"})
+    body.append({"type": "paragraph", "text": "旧版客户端使用Objective-C编写，新版已全部迁移。"})
     data = {"meta": {"seq": "1", "version": "6", "date": "2026-12-07"},
             "cover": {"title": "承包商培训功能操作手册（企业管理员）", "version": "（V6）", "scope": "适用对象：企业管理员"},
             "body": body, "appendices": [{"title": "常见问题", "body": ["忘记密码时，在登录页点击“忘记密码”，按提示重置。"]}]}
@@ -251,6 +252,9 @@ def test_long(tmp):
         cx, cy = int(e.get("cx")), int(e.get("cy"))
         assert cx <= 9412 * 635 + 1, "图片超出版心"
         assert abs(cx / cy - 1600 / 900) < 0.01 or abs(cx / cy - 1.5) < 0.01, "图片宽高比改变"
+    hy = [p for p in d.body.iter(w("p")) if "Objective-C" in ck.plain(p)]
+    assert hy and any(p.find(".//" + w("noBreakHyphen")) is not None for p in hy), \
+        "字母间连字符应写成 w:noBreakHyphen，避免行尾折成“Objective-”和“C”"
     quote_runs = [r for r in d.body.iter(w("r")) if ck.has_cjk_ambiguous("".join(t.text or "" for t in r.iter(w("t"))))]
     assert quote_runs, "长文应含中文引号"
     assert all(r.find("%s/%s" % (w("rPr"), w("rFonts"))) is not None
@@ -275,7 +279,7 @@ def test_long(tmp):
     assert run(SCRIPTS / "check_docx.py", nt, "--format", "--no-toc").returncode == 0, "--no-toc 检查应通过"
     assert run(SCRIPTS / "check_docx.py", nt, "--format").returncode == 1, "不加 --no-toc 应报缺少目录"
     return (f"约 {pages:.0f} 页（估算）；标题 1/2/3 级 {levels[1]}/{levels[2]}/{levels[3]}；0 分页符、0 空段落；"
-            "中文引号按中文字体；--no-toc 生成与检查一致；目录页码须在 Word 中更新后核对")
+            "中文引号按中文字体；连字符不折行；--no-toc 生成与检查一致；目录页码须在 Word 中更新后核对")
 
 
 # ---------------------------------------------------------------- 4 选项
