@@ -1,58 +1,250 @@
 # word-standard-format
 
-Claude Code 插件：按《总编室Word文档写作与排版标准》生成、重排、检查 Word（.docx）文档。
+一个 Claude Code 插件：按《Word 文档写作与排版标准》生成、重排和检查 Word（.docx）文档。
 
-- **生成**：把要点、Markdown 或结构化 JSON 输出成带封面、自动目录、页眉页脚、标题样式的标准 Word。
-- **重排**：把已有 Word 改成标准版式，保留全部文字、图片和表格，不改写文字。
-- **检查**：列出空格、标点、称谓、图注编号、目录、标题样式、空白页、错别字等问题，定位到段落。
+用自然语言告诉 Claude 要做什么，就能得到版式统一、可以直接交付的 Word 文件。封面、自动目录、页眉页脚、标题层级、图注表题、表格样式和文件命名都按标准自动完成；也可以检查文字和版式问题，并逐条定位到段落。
+
+> 本仓库内置的标准是某单位总编室《Word文档写作与排版标准 V1.1》的**公开版**：删去了内部附录和考核条款，示例改为通用写法，版式参数与原件一致。其他团队可以 fork 后替换参数，改成自己的标准，见[适配自己的标准](#适配自己的标准)。
+
+当前版本：1.3.3
+
+## 功能
+
+| 功能 | 说明 |
+|---|---|
+| 生成 | 把要点、Markdown 或结构化 JSON 输出成标准 Word，带封面、目录、页眉页脚、标题样式，图注与表题连续编号 |
+| 重排 | 把已有 Word 改成标准版式，保留全部文字、图片和表格，不改写文字；输出前与原文比对，内容不一致就不写出文件 |
+| 检查 | 十项文字与结构检查（空格、标点、称谓、图注编号、目录、标题样式、空白页、错别字等），分“错误”和“警告”两级，附原文片段和修改建议 |
+
+主要特点：
+
+- **只以标准为依据**：所有字号、行距、页边距都读取自 [`format-spec.md`](skills/word-standard-format/references/format-spec.md) 的 JSON 参数块，脚本里不写死任何版式数值。
+- **用样式排版**：标题、正文、图注、表格各自套用样式，不逐段手工设置格式；标题带大纲级别，能进入导航窗格和目录。
+- **生成后自检**：文件写出后重新打开，逐项断言页面、样式、目录域、分节、表格和图片，有一项不合格就报错，不生成文件。
+- **不需要渲染器**：只依赖 python-docx 和 lxml，不调用 Word、LibreOffice，也没有任何转图片的步骤。
+
+## 示例
+
+[`examples/`](examples/) 目录里有一份完整示例，内容均为虚构：
+
+| 文件 | 说明 |
+|---|---|
+| [`demo.json`](examples/demo.json) | 输入：虚构的“示例学习平台课程管理功能操作手册” |
+| [`assets/`](examples/assets/) | 示意截图，由脚本绘制的色块构成，不含真实界面 |
+| [`output/`](examples/output/) | 输出：`1. 示例学习平台课程管理功能操作手册（企业管理员）-261214-V1.docx` 和检查报告 `check-report.txt` |
+| [`make_demo.py`](examples/make_demo.py) | 一键重新生成以上全部产物 |
+
+示例文档包含：
+
+- **封面**：单位、部门、文档名称、版本、适用对象、日期，逐行居中；封面不显示页眉页脚。
+- **目录**：Word 自动目录，已预先填入一、二级标题；打开后全选按 F9，选“更新整个目录”即可生成页码。
+- **正文**：一、二、三级标题，步骤用“（1）（2）”编号，含 3 张图和 2 张表，图注、表题连续编号。
+- **关键数据加粗**：只加粗与所在章节标题同值的数据，如“1280人次”“86.5%”。
+- **页眉页脚**：页眉右侧显示电话，页脚居中显示页码，正文从第 1 页起编。
+
+检查报告 `check-report.txt` 的内容：
+
+```
+[警告] 检查6·目录未更新 | 目录域 | 14条目录尚无页码 | 在Word中全选后按F9，选择“更新整个目录”，再核对页码
+合计：错误 0 条，警告 1 条
+```
+
+重新生成示例：
+
+```bash
+python3 examples/make_demo.py
+```
 
 ## 安装
 
-需要 Claude Code 和 Python 3.9 及以上。在 Claude Code 中执行：
+需要 [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) 和 Python 3.9 及以上版本。在 Claude Code 中执行：
 
 ```
 /plugin marketplace add luckyhong/word-standard-format
 /plugin install word-standard-format@word-standard-format
 ```
 
-重启 Claude Code 即可使用。首次运行会自动把 python-docx、lxml 装到 `~/.cache/word-standard-format/venv`（需联网）。
+重启 Claude Code 后即可使用。首次运行时，脚本会自动把 python-docx、lxml 安装到独立的虚拟环境 `~/.cache/word-standard-format/venv`，不影响系统 Python。这一步需要联网；也可以用环境变量 `WSF_VENV` 指定其他安装位置。
 
-更新：`/plugin marketplace update word-standard-format`
+| 操作 | 命令 |
+|---|---|
+| 更新 | `/plugin marketplace update word-standard-format`，然后重启 Claude Code |
+| 卸载 | `/plugin uninstall word-standard-format@word-standard-format` |
 
 ## 使用
 
-直接对 Claude 说：
+### 在 Claude Code 中
 
-- “把这个 Word 按总编室标准排版”（附 .docx）
-- “根据这些要点生成一份操作手册 Word，序号 1，版本 V6”
-- “检查这个 Word 是否符合总编室标准”
+用自然语言描述需求，附上文件或内容即可：
 
-- “生成 Word，页眉不要电话”（默认按标准显示电话，委托人要求时才去掉）
-- “年终总结不要目录”（`--no-toc`，委托人要求时不受 5 页配目录规则限制）
-- “生成 Word，关键数据加粗”（加粗与章节标题同值的数据；不使用彩色，标准规定强调只用加粗）
+| 场景 | 示例说法 |
+|---|---|
+| 重排 | “把这个 Word 按总编室标准排版”（附上 .docx 文件） |
+| 生成 | “根据这些要点生成一份操作手册 Word，序号 1，版本 V6” |
+| 检查 | “检查这个 Word 是否符合总编室标准” |
+| 年终总结 | “把这份年终总结整理成标准 Word” |
+| 突出数据 | “生成 Word，关键数据加粗” |
+| 委托人特别要求 | “页眉不要电话”“这份总结不要目录” |
 
-正文估算 5 页以上自动配目录，目录已预填一、二级标题；拿到文件后在 Word 中全选按 F9，选“更新整个目录”生成页码。
+拿到文件后，在 Word 中全选并按 F9，选择“更新整个目录”，再核对目录页码与正文是否一致。
+
+### 命令行
+
+脚本也可以不经过 Claude 单独使用。以下命令在 `skills/word-standard-format/` 目录下运行：
+
+```bash
+# 生成：输入为 JSON、Markdown 或纯文本
+python3 scripts/build_docx.py 内容.json --out-dir 输出目录
+python3 scripts/build_docx.py 草稿.md --out-dir 输出目录 --seq 1 --version 6 --date 2026-12-07
+
+# 重排：输入为已有的 Word 文件
+python3 scripts/build_docx.py 原文件.docx --out-dir 输出目录 --seq 1 --version 6
+
+# 检查
+python3 scripts/check_docx.py 文件.docx            # 十项文字与结构检查
+python3 scripts/check_docx.py 文件.docx --format   # 追加版式断言
+python3 scripts/check_docx.py 文件.docx --json     # 以 JSON 格式输出
+```
+
+`build_docx.py` 的常用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--out-dir` | 输出目录，默认为当前目录；同名文件直接覆盖 |
+| `--seq` / `--version` / `--date` | 文件名中的序号、版本号、日期（YYYY-MM-DD），用于按标准命名 |
+| `--title` / `--unit` / `--dept` / `--scope` | 封面各行的文字；重排时也可以用 `--cover-json` 整体指定 |
+| `--toc auto\|on\|off` | 目录：默认按估算页数判断，正文 5 页以上必须配目录 |
+| `--no-toc` | 委托人要求不配目录时使用，不受 5 页规则限制 |
+| `--no-header` | 委托人要求不显示页眉电话时使用 |
+| `--bold-data off\|core\|all` | 关键数据加粗：默认不加粗；`core` 只加粗与章节标题同值的数据，`all` 加粗全部“数字＋单位” |
+| `--image-width-cm` | 同类图片的统一宽度（厘米），不超过版心 |
+| `--author` | 文件属性中的作者，默认留空 |
+
+`check_docx.py` 的参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--format` | 追加版式断言 |
+| `--json` | 以 JSON 格式输出 |
+| `--alias 旧称=新称` | 追加需要检查的新旧名称 |
+| `--no-header` / `--no-toc` | 生成时用过同名参数的文件，检查时同样加上 |
+
+退出码：
+
+- `build_docx.py`：成功为 0，失败为 1。
+- `check_docx.py`：没有错误为 0（可以有警告），有错误为 1，文件无法读取为 2。
+
+### 输入格式
+
+**JSON**（推荐，结构最稳定）。完整写法见 [`examples/demo.json`](examples/demo.json)：
+
+```json
+{
+  "meta": {"seq": "1", "version": "1", "date": "2026-12-14", "bold_data": "core"},
+  "cover": {"title": "示例功能操作手册（企业管理员）", "version": "（V1）", "scope": "适用对象：企业管理员"},
+  "body": [
+    {"type": "heading", "level": 1, "text": "1.功能权限说明"},
+    {"type": "paragraph", "text": "正文……"},
+    {"type": "paragraph", "runs": [{"text": "需强调的内容", "bold": true}, {"text": "其余文字。"}]},
+    {"type": "image", "path": "assets/page.png", "caption": "首页总览"},
+    {"type": "table", "caption": "字段说明", "header": ["字段", "说明"], "rows": [["名称", "与OA一致"]]}
+  ],
+  "appendices": [{"title": "常见问题", "body": ["……"]}]
+}
+```
+
+图注和表题不写编号时，会自动按“图N 图题”“表N 表题”连续编号。
+
+**Markdown / 纯文本**：
+
+- 开头可用 front matter 写 `title`、`seq`、`version`、`date`。
+- 按“1.”“1.1”“1.1.1”编号或 `#` 识别标题层级。
+- `1. ` 列表转为“（1）”。
+- `![图题](路径)` 识别为图片，`|` 表格识别为表格。
+
+## 版式要点
+
+完整参数及每项的出处见 [`format-spec.md`](skills/word-standard-format/references/format-spec.md)。
+
+| 项目 | 标准 |
+|---|---|
+| 页面 | A4，上下左右页边距 2.2 厘米；页眉距边界 0.5 厘米，页脚距边界 1.3 厘米 |
+| 页眉页脚 | 页眉右对齐，宋体小四；页脚居中显示页码；封面无页眉页脚，目录页不编页码，正文从 1 起编 |
+| 封面 | 单位与部门（微软雅黑 18 磅加粗）、文档名称（方正公文小标宋 26 磅加粗）、版本、适用对象、日期，逐行居中 |
+| 目录 | 标题“目  录”用仿宋_GB2312 20 磅加粗居中；使用 Word 自动目录，只显示一、二级标题 |
+| 标题 | 一级方正楷体_GB2312 16 磅，二级仿宋_GB2312 16 磅加粗，三级仿宋_GB2312 16 磅；编号写作“1.”“1.1”“1.1.1”，与文字紧接 |
+| 正文 | 仿宋_GB2312 16 磅（三号），1.5 倍行距，首行缩进 2 字符，两端对齐 |
+| 图注、表题 | 宋体 10.5 磅居中；“图N 图题”在图下，“表N 表题”在表上，全文连续编号 |
+| 表格 | 宽度固定为版心宽，0.5 磅黑色单线，表头浅灰底（F2F2F2）、加粗、居中 |
+| 颜色 | 文字一律黑色，强调只用加粗 |
+| 文件名 | 有版本号：`序号. 标题-YYMMDD-V版本.docx`；无版本号：`序号. M月D日-标题.docx` |
+
+## 检查项
+
+| 编号 | 检查内容 |
+|---|---|
+| 1 | 中文与英文、数字之间的多余空格 |
+| 2 | 半角标点、连用标点、省略号、区间符号、括号配对 |
+| 3 | 空格代替缩进、行末空格、连续空格 |
+| 4 | 空段落、手工分页符、重复分页（空白页隐患） |
+| 5 | 标题是否套用标题样式、标题编号格式、编号与英文或数字粘连 |
+| 6 | 是否按篇幅配目录、目录是否已更新、目录条目与正文标题是否一致 |
+| 7 | 图注、表题的格式与连续编号 |
+| 8 | 称谓混用、新旧名称并存 |
+| 9 | “三个方面”这类数量表述与实际列举的项数是否一致 |
+| 10 | 高频错别字、占位文字 |
+
+引号、书名号内作为示例引用的内容不算错误。加 `--format` 时，还会断言页面、样式、目录域、分节、表格、图片和颜色是否符合版式参数。
+
+## 已知限制
+
+- **目录页码需要在 Word 中更新**：脚本不渲染文档，算不出页码。目录已预填标题，打开文件后全选按 F9，选“更新整个目录”即可；在 Word 以外的软件中打开，可能不会自动更新。
+- **需要安装标准字体**：方正公文小标宋、方正楷体_GB2312、仿宋_GB2312 未安装时，Word 会用其他字体代替显示，但文件里的字体设置本身是正确的。
+- **重排依靠规则识别**：封面各行和“手工加粗冒充的标题”按规则识别；个别不规范的文档，可能需要用 `--cover-json` 等参数手动指定。
+- **错别字只查词表**：第 10 项检查只覆盖 [`text-rules.md`](skills/word-standard-format/references/text-rules.md) 中列出的高频错别字，不能代替人工通读。
 
 ## 目录结构
 
 ```
+.claude-plugin/
+├── plugin.json                  插件信息（名称、版本）
+└── marketplace.json             插件市场清单
 skills/word-standard-format/
-├── SKILL.md                     技能流程
-├── scripts/build_docx.py        生成与重排，生成后结构化自检
+├── SKILL.md                     技能流程（Claude 按此执行）
+├── scripts/build_docx.py        生成与重排，写出后做结构化自检
 ├── scripts/check_docx.py        十项文字与结构检查，--format 追加版式断言
 └── references/
-    ├── format-spec.md           版式参数（JSON 块为唯一数值来源）
+    ├── format-spec.md           版式参数（JSON 块为唯一的数值来源）
     ├── text-rules.md            文字规则与错别字、称谓词表
     └── source-standard.docx     标准原件（公开版）
-tests/run_acceptance.py          四项验收
+examples/                        示例输入、示意截图、输出文件与生成脚本
+tests/run_acceptance.py          四项验收测试
 ```
 
-## 维护
+## 适配自己的标准
 
-修改版式参数只改 `references/format-spec.md` 的 JSON 块；增删错别字或称谓只改 `references/text-rules.md` 的 JSON 块。改完运行：
+1. 改版式：只改 [`format-spec.md`](skills/word-standard-format/references/format-spec.md) 末尾的 JSON 参数块（页面、封面、页眉文字、各级标题与正文的字体字号、表格等），并同步更新文件上方的说明表。
+2. 改文字规则：只改 [`text-rules.md`](skills/word-standard-format/references/text-rules.md) 末尾的 JSON 词表（称谓、新旧名称、错别字、占位文字）。
+3. 换标准原件：替换 `references/source-standard.docx`，回归验收会用它做比对。
+4. 修改 `SKILL.md` 和 `.claude-plugin/` 中的名称与描述，避免与本插件混淆。
 
+## 开发与维护
+
+修改参数或脚本后，在仓库根目录运行验收测试：
+
+```bash
+python3 tests/run_acceptance.py          # 加 --keep 可保留测试产物
 ```
-python3 tests/run_acceptance.py
-```
 
-四项（回归重排标准原件、脏稿十项检查、10 页以上长文、短文目录、关键数据与页眉选项）全部通过后再提交，并在 `.claude-plugin/plugin.json` 中递增版本号。
+四项验收内容：
+
+1. 回归：重排标准原件，逐段比对文字、字体字号、行距缩进、标题层级和页面设置。
+2. 脏稿：构造有问题的文档，十项检查必须全部命中并定位到段落。
+3. 长文：生成 10 页以上的文档，核对标题层级、目录预填条目、分节和图片比例。
+4. 选项：短文目录的自动判断、编号粘连、关键数据加粗，以及页眉、目录开关。
+
+全部通过后再提交。提交前在 `.claude-plugin/plugin.json` 中递增版本号，并运行 `python3 examples/make_demo.py` 更新示例。
+
+## 许可
+
+本仓库暂未附开源许可证。如需在本仓库之外复制、修改或分发，请先联系仓库维护者。
