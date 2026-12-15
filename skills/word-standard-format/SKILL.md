@@ -9,13 +9,13 @@ description: 按安星达总编室《Word文档写作与排版标准》生成、
 
 ## 运行环境
 
-以本技能所在目录（加载技能时显示的 Base directory）为 `SK`，用系统 `python3`（3.9 及以上）直接运行脚本：
+以本 SKILL.md 所在目录为 `SK`（Claude Code 显示为 Base directory；其他工具为技能的安装位置，如 `~/.agents/skills/word-standard-format`），用系统 `python3`（3.9 及以上；Windows 用 `py -3`）直接运行脚本：
 
 ```bash
 SK="<本技能目录>"
 ```
 
-首次运行时脚本自动在 `~/.cache/word-standard-format/venv` 安装 python-docx、lxml 并继续执行，不需要另装依赖；安装失败时把报错原文告诉用户（多为无网络）。不要调用 LibreOffice、soffice、doc2pdf 或任何渲染、转图片步骤。
+首次运行时脚本自动在 `~/.cache/word-standard-format/venv` 安装 python-docx、lxml 并继续执行，不需要另装依赖；安装失败时把报错原文告诉用户（多为无网络）。不要调用 LibreOffice、soffice、doc2pdf 或任何渲染、转图片步骤。当前环境不能执行命令时，写好输入文件（JSON 或 Markdown），把要运行的命令交给用户执行，不要假装已生成文件。
 
 ## 判断走哪条流程
 

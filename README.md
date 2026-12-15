@@ -1,12 +1,14 @@
 # word-standard-format
 
-一个 Claude Code 插件：按《Word 文档写作与排版标准》生成、重排和检查 Word（.docx）文档。
+按《Word 文档写作与排版标准》生成、重排和检查 Word（.docx）文档的 AI 智能体技能。
 
-用自然语言告诉 Claude 要做什么，就能得到版式统一、可以直接交付的 Word 文件。封面、自动目录、页眉页脚、标题层级、图注表题、表格样式和文件命名都按标准自动完成；也可以检查文字和版式问题，并逐条定位到段落。
+技能采用开放的 [Agent Skills](https://agentskills.io) 格式，可用于 Claude Code、Codex、Cursor、Gemini CLI、OpenCode、GitHub Copilot 等智能体工具；后端模型不限，Claude、GPT、Grok、DeepSeek 等均可，只要所用工具能读取文件、执行命令。
+
+用自然语言告诉智能体要做什么，就能得到版式统一、可以直接交付的 Word 文件。封面、自动目录、页眉页脚、标题层级、图注表题、表格样式和文件命名都按标准自动完成；也可以检查文字和版式问题，并逐条定位到段落。
 
 > 本仓库内置的标准是某单位总编室《Word文档写作与排版标准 V1.1》的**公开版**：删去了内部附录和考核条款，示例改为通用写法，版式参数与原件一致。其他团队可以 fork 后替换参数，改成自己的标准，见[适配自己的标准](#适配自己的标准)。
 
-当前版本：1.3.3
+当前版本：1.4.0
 
 ## 功能
 
@@ -57,25 +59,74 @@ python3 examples/make_demo.py
 
 ## 安装
 
-需要 [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) 和 Python 3.9 及以上版本。在 Claude Code 中执行：
+各工具的共同前提：Python 3.9 及以上。首次运行时，脚本会自动把 python-docx、lxml 安装到独立的虚拟环境 `~/.cache/word-standard-format/venv`，不影响系统 Python。这一步需要联网；也可以用环境变量 `WSF_VENV` 指定其他安装位置。
+
+| 工具 | 安装方式 | 技能目录 |
+|---|---|---|
+| Claude Code | 插件市场（见下文） | 由插件管理 |
+| Codex、Cursor、Gemini CLI、OpenCode、GitHub Copilot 等 | `./install.sh` | `~/.agents/skills/`（各工具共用） |
+| 其他支持 Agent Skills 的工具 | `./install.sh --dir <该工具的技能目录>` | 自定义 |
+
+### Claude Code
+
+在 Claude Code 中执行：
 
 ```
 /plugin marketplace add luckyhong/word-standard-format
 /plugin install word-standard-format@word-standard-format
 ```
 
-重启 Claude Code 后即可使用。首次运行时，脚本会自动把 python-docx、lxml 安装到独立的虚拟环境 `~/.cache/word-standard-format/venv`，不影响系统 Python。这一步需要联网；也可以用环境变量 `WSF_VENV` 指定其他安装位置。
+重启 Claude Code 后即可使用。
 
 | 操作 | 命令 |
 |---|---|
 | 更新 | `/plugin marketplace update word-standard-format`，然后重启 Claude Code |
 | 卸载 | `/plugin uninstall word-standard-format@word-standard-format` |
 
+### Codex、Cursor、Gemini CLI、OpenCode 等
+
+克隆仓库后运行安装脚本（macOS / Linux），技能会复制到 `~/.agents/skills/word-standard-format`：
+
+```bash
+git clone https://github.com/luckyhong/word-standard-format.git
+cd word-standard-format
+./install.sh
+```
+
+装好后重启所用的工具即可。Codex 中也可以用 `$word-standard-format` 显式调用。
+
+`install.sh` 的其他用法：
+
+| 命令 | 说明 |
+|---|---|
+| `./install.sh --project <项目目录>` | 只装到该项目的 `.agents/skills/`，可随项目提交，团队成员打开项目即可使用 |
+| `./install.sh --dir <技能目录>` | 装到其他工具的技能目录 |
+| `./install.sh --claude` | 装到 `~/.claude/skills/`，供不使用插件市场的 Claude Code；已装插件的不要再装，否则会出现两份 |
+| `./install.sh --link` | 用软链接代替复制，之后 `git pull` 即可更新，适合维护者 |
+| `./install.sh --uninstall` | 卸载；可与上面的位置参数组合 |
+
+更新：在仓库目录执行 `git pull` 后重新运行 `./install.sh`。目标位置已有同名目录但不是本技能时，脚本会停止，不会覆盖。
+
+Gemini CLI 也可以按其官方文档直接从仓库安装：`gemini skills install https://github.com/luckyhong/word-standard-format.git --path skills/word-standard-format`。
+
+Windows：把 `skills/word-standard-format` 整个目录复制到 `%USERPROFILE%\.agents\skills\` 下即可，脚本用 `py -3` 运行。Windows 环境尚未经过完整测试。
+
+### 使用 Grok、DeepSeek 等模型
+
+Grok、DeepSeek、Qwen、Kimi 等是模型，不是工具。在支持 Agent Skills、并能接入这些模型的智能体工具里使用本技能即可。例如 OpenCode 原生支持 xAI（Grok），也能通过 OpenAI 兼容接口接入 DeepSeek 等模型服务；按上一节安装，再在工具里切换模型。
+
+### 只能对话、不能执行命令的环境
+
+网页版聊天这类环境无法直接生成文件，可以分两步完成：
+
+1. 把 [`SKILL.md`](skills/word-standard-format/SKILL.md)、[`text-rules.md`](skills/word-standard-format/references/text-rules.md) 和要整理的内容发给模型，请它按 [`examples/demo.json`](examples/demo.json) 的格式输出 JSON。
+2. 把 JSON 保存为文件，在本机运行 `python3 skills/word-standard-format/scripts/build_docx.py 内容.json --out-dir 输出目录`，再用 `check_docx.py` 检查。
+
 ## 使用
 
-### 在 Claude Code 中
+### 在智能体工具中
 
-用自然语言描述需求，附上文件或内容即可：
+用自然语言描述需求，附上文件或内容即可，智能体会按技能流程调用脚本：
 
 | 场景 | 示例说法 |
 |---|---|
@@ -90,7 +141,7 @@ python3 examples/make_demo.py
 
 ### 命令行
 
-脚本也可以不经过 Claude 单独使用。以下命令在 `skills/word-standard-format/` 目录下运行：
+脚本也可以不经过任何智能体，单独使用。以下命令在 `skills/word-standard-format/` 目录下运行：
 
 ```bash
 # 生成：输入为 JSON、Markdown 或纯文本
@@ -207,10 +258,10 @@ python3 scripts/check_docx.py 文件.docx --json     # 以 JSON 格式输出
 
 ```
 .claude-plugin/
-├── plugin.json                  插件信息（名称、版本）
-└── marketplace.json             插件市场清单
+├── plugin.json                  Claude Code 插件信息（名称、版本）
+└── marketplace.json             Claude Code 插件市场清单
 skills/word-standard-format/
-├── SKILL.md                     技能流程（Claude 按此执行）
+├── SKILL.md                     技能流程（Agent Skills 格式，智能体按此执行）
 ├── scripts/build_docx.py        生成与重排，写出后做结构化自检
 ├── scripts/check_docx.py        十项文字与结构检查，--format 追加版式断言
 └── references/
@@ -218,6 +269,8 @@ skills/word-standard-format/
     ├── text-rules.md            文字规则与错别字、称谓词表
     └── source-standard.docx     标准原件（公开版）
 examples/                        示例输入、示意截图、输出文件与生成脚本
+install.sh                       安装到 Codex、Cursor、Gemini CLI、OpenCode 等工具的技能目录
+AGENTS.md                        智能体在本仓库中工作的说明（CLAUDE.md 引用它）
 tests/run_acceptance.py          四项验收测试
 ```
 
