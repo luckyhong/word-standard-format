@@ -13,6 +13,6 @@
 - 排版用样式解决，不逐段设置手工格式。
 - `SKILL.md` 保持工具无关：用祈使句，500 行以内，不写某个智能体工具专属的用法。技能目录里不放 README、CHANGELOG 等附属文件。
 - 改完在仓库根目录运行 `python3 tests/run_acceptance.py`，四项全部通过后：
-  1. 递增 `.claude-plugin/plugin.json` 的 `version`，同步 README 中的“当前版本”；
+  1. 递增 `.claude-plugin/plugin.json` 的 `version`，同步 README 顶部的版本徽章；
   2. 运行 `python3 examples/make_demo.py` 更新示例。
 - 示例和测试只用虚构内容；不提交个人信息、本机路径、账号或密钥。
