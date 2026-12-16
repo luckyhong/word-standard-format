@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""按《总编室Word文档写作与排版标准》生成或重排 .docx。
+"""按总编室《文档编写规范》V2.0 生成或重排 .docx。
 
 输入（按扩展名判断）：
-  .json        结构化内容：cover、toc、body（有序块）、appendices
-  .md / .txt   纯文本或 Markdown：自动识别标题层级、步骤编号、图注表注、表格、图片
+  .json        结构化内容：meta、cover、body（有序块）、appendices
+  .md / .txt   纯文本或 Markdown：自动识别标题层级（中文编号或小数编号）、步骤编号、图注表注、表格、图片
   .docx        重排模式：保留全部文字、图片、表格内容，只改版式
+
+文种（--doc-type）：general 通用文档（默认，中文编号）、manual 功能类文档（小数编号）、article 对外文稿（公众号版式）。
 
 用法示例：
   build_docx.py 内容.json --out-dir 输出目录
-  build_docx.py 草稿.md --title "承包商培训功能操作手册（企业管理员）" --seq 1 --version 6 --date 2026-12-07
-  build_docx.py 旧文档.docx --out-dir 输出目录 --seq 130
+  build_docx.py 草稿.md --doc-type manual --title "承包商培训功能操作手册" --subtitle "（企业管理员）" \
+      --scope 企业管理员 --version 7 --date 2026-12-16
+  build_docx.py 文稿.md --doc-type article --seq 135 --date 2026-12-15
+  build_docx.py 旧文档.docx --out-dir 输出目录 --version 3
 
 版式数值全部取自 references/format-spec.md；生成后重新打开文件做结构化断言，不合格则不落盘并以非 0 退出。
 缺少 python-docx、lxml 时，导入 check_docx 会自动安装到独立虚拟环境并重新执行本命令。
@@ -205,15 +209,10 @@ def _rpr_of(r_el):
     return rpr
 
 
-def heading_level_by_number(t):
-    # 节号最多两位：“3.2027年工作目标”按一级标题“3.”识别，不当成二级“3.2027”
-    if re.match(r"^\d+\.\d{1,2}\.\d{1,2}(?![.\d])", t):
-        return 3
-    if re.match(r"^\d+\.\d{1,2}(?![.\d])", t):
-        return 2
-    if re.match(r"^(\d+\.(?!\d{1,2}(?!\d))|附录[A-Z]|第[一二三四五六七八九十]+章|[一二三四五六七八九十]+、)", t):
-        return 1
-    return 0
+def heading_level_by_number(t, numbering=None):
+    """按编号判断级别。中文编号：一、（一）1.（1）；小数编号：1. 1.1 1.1.1（节号最多两位，“3.2027年”按一级“3.”）。
+    在本体系里认不出时再按另一套认，混用的编号照样成为标题，由检查报“编号体系混用”。"""
+    return ck.heading_number_level(t, numbering) or (ck.heading_number_level(t) if numbering else 0)
 
 
 def md_inline(text):
@@ -239,9 +238,12 @@ def read_text(path, cli_title=None):
             if ":" in line:
                 k, v = line.split(":", 1)
                 k, v = k.strip(), v.strip().strip('"')
-                (meta if k in ("seq", "version", "date") else cover)[k] = v
+                (meta if k in META_KEYS else cover)[k] = v
         raw = raw[m.end():]
     lines = raw.splitlines()
+    # 先认编号体系：“1.标题”在中文编号里是三级，在小数编号里是一级
+    cands = [re.sub(r"^#{1,6}\s+", "", x.strip()) for x in lines]
+    numbering = meta.get("numbering") or ck.detect_numbering([c for c in cands if ck.looks_like_heading(c)])
     blocks, notes = [], []
     raw_heads = []  # (block, hashes)
     i = 0
@@ -293,8 +295,8 @@ def read_text(path, cli_title=None):
         if mu:
             blocks.append({"t": "p", "segs": md_inline(mu.group(1))})
             continue
-        if ck.looks_like_heading(s):
-            blocks.append({"t": "h", "level": heading_level_by_number(s), "segs": md_inline(s)})
+        if ck.looks_like_heading(s) and heading_level_by_number(s, numbering):
+            blocks.append({"t": "h", "level": heading_level_by_number(s, numbering), "segs": md_inline(s)})
             continue
         blocks.append({"t": "p", "segs": md_inline(s) if is_md else segs_of(s)})
     # 文档名称：front matter / 命令行 / 首个无编号标题或首行
@@ -302,7 +304,7 @@ def read_text(path, cli_title=None):
         first = blocks[0] if blocks else None
         if first and first["t"] in ("h", "p"):
             t = seg_text(first["segs"]).strip()
-            if not heading_level_by_number(t) and len(t) <= 40 and "。" not in t:
+            if not heading_level_by_number(t, numbering) and len(t) <= 40 and "。" not in t:
                 cover["title"] = t
                 blocks.pop(0)
                 raw_heads = [(b, n) for b, n in raw_heads if b is not first]
@@ -311,9 +313,12 @@ def read_text(path, cli_title=None):
         min_h = min(n for _, n in raw_heads)
         for b, n in raw_heads:
             t = seg_text(b["segs"])
-            b["level"] = heading_level_by_number(t) or min(3, n - min_h + 1)
+            b["level"] = heading_level_by_number(t, numbering) or min(4, n - min_h + 1)
     # 表题与表格配对
     return cover, blocks, meta, notes
+
+
+META_KEYS = ("seq", "version", "date", "doc_type", "numbering", "toc", "toc_levels", "bold_data", "author")
 
 
 def _md_row(s):
@@ -402,11 +407,19 @@ def read_docx(path):
         if idx > 0 and it["pbb"]:
             boundary = idx
             break
-    if boundary is not None and boundary <= 12 and (has_toc or any(items[j][1]["page_breaks"] or items[j][1]["has_sect"] for j in range(boundary)) or (boundary < len(items) and items[boundary][1].get("pbb"))):
+    n_lines = sum(1 for j in range(boundary or 0) if items[j][0] == "p" and items[j][1]["text"])
+    if boundary is not None and boundary <= 40 and n_lines <= 10 and (has_toc or any(items[j][1]["page_breaks"] or items[j][1]["has_sect"] for j in range(boundary)) or (boundary < len(items) and items[boundary][1].get("pbb"))):
         cover_lines = [items[j][1] for j in range(boundary) if items[j][1]["text"]]
+        cover_imgs = sum(len(items[j][1]["images"]) for j in range(boundary))
         start = boundary
+    else:
+        cover_imgs = 0
     cover = map_cover(cover_lines, notes)
+    if cover_imgs:
+        notes.append(f"封面上的图片 {cover_imgs} 张未保留：封面只排单位、名称、副标题、版本、编制单位、适用对象、日期七项文字（规范二（二））")
 
+    numbering = ck.detect_numbering([it["text"] for k, it in items[start:]
+                                     if k == "p" and (it["level"] or ck.looks_like_heading(it["text"]))])
     blocks = []
     for k, it in items[start:]:
         if k == "tbl":
@@ -422,10 +435,10 @@ def read_docx(path):
         if t:
             level = it["level"]
             if not level and ck.looks_like_heading(t) and (it["bold_all"] or (it["sz"] and body_sz and it["sz"] > body_sz)):
-                level = heading_level_by_number(t)
-                stats["fake_heading"] += 1
+                level = heading_level_by_number(t, numbering)
+                stats["fake_heading"] += 1 if level else 0
             if level:
-                blocks.append({"t": "h", "level": min(level, 3), "segs": it["segs"]})
+                blocks.append({"t": "h", "level": min(level, 4), "segs": it["segs"]})
             elif it["style"] == "caption" or ck.is_caption_text(t):
                 blocks.append({"t": "cap", "text": t})
             else:
@@ -436,7 +449,7 @@ def read_docx(path):
                    ("trim", "去除段首段尾空格 {} 段"), ("fake_heading", "手工标题改套标题样式 {} 个"), ("txbx", "文本框内段落转为正文 {} 段")):
         if stats[k]:
             notes.append(msg.format(stats[k]))
-    return cover, blocks, {}, notes
+    return cover, blocks, {"cover_images": cover_imgs}, notes
 
 
 def _trim_segs(segs):
@@ -487,29 +500,34 @@ def read_table(tbl, d, image_spec, extent_for):
     return {"t": "tbl", "rows": rows, "header_rows": max(1, header_rows)}
 
 
+COVER_LABELS = (("version", r"^(版本[:：]|（?\(?[Vv]\d)"), ("dept", r"^(编制单位|编制部门|部门)[:：]"),
+                ("scope", r"^(适用对象|适用范围|适用角色)[:：]"), ("date", r"^日期[:：]|^\d{4}年\d{1,2}月(\d{1,2}日)?$"))
+
+
+UNIT_RE = r"(公司|协会|集团|中心|研究院|研究所|学院|大学|委员会|局|厅|办公室)$"
+
+
 def map_cover(lines, notes):
+    """封面行：字号最大的是文档名称，之前一行是单位；之后带“版本：”“编制单位：”“适用对象：”“日期：”的按标签认，
+    第一行不带标签的是副标题。"""
     if not lines:
         return {}
     texts = [x["text"] for x in lines]
     ti = max(range(len(lines)), key=lambda j: (lines[j]["sz"] or 0, -j))
     cover = {"title": texts[ti]}
     before = texts[:ti]
-    if len(before) >= 1:
+    extra = []
+    if before:
         cover["unit"] = before[0]
-    if len(before) >= 2:
-        cover["dept"] = before[1]
-    extra = before[2:]
+        extra += before[1:]
     for t in texts[ti + 1:]:
-        if "version" not in cover and re.match(r"^（?\(?(V\d|版本|v\d)", t):
-            cover["version"] = t
-        elif "date" not in cover and (("日期" in t) or re.search(r"\d{4}年\d{1,2}月(\d{1,2}日)?$", t)):
-            cover["date"] = t
-        elif "scope" not in cover and "version" in cover:
-            cover["scope"] = t
-        elif "version" not in cover:
-            cover["version"] = t
-        elif "scope" not in cover:
-            cover["scope"] = t
+        key = next((k for k, pat in COVER_LABELS if re.match(pat, t)), None)
+        if key is None and "unit" not in cover and re.search(UNIT_RE, t):
+            key = "unit"  # 单位名称写在文档名称下方的封面
+        if key and key not in cover:
+            cover[key] = t
+        elif key is None and "subtitle" not in cover:
+            cover["subtitle"] = t
         else:
             extra.append(t)
     if extra:
@@ -519,6 +537,25 @@ def map_cover(lines, notes):
 
 
 # ====================================================================== 写出
+SETTINGS_ORDER = (
+    "writeProtection view zoom removePersonalInformation removeDateAndTime doNotDisplayPageBoundaries displayBackgroundShape "
+    "printPostScriptOverText printFractionalCharacterWidth printFormsData embedTrueTypeFonts embedSystemFonts saveSubsetFonts "
+    "saveFormsData mirrorMargins alignBordersAndEdges bordersDoNotSurroundHeader bordersDoNotSurroundFooter gutterAtTop "
+    "hideSpellingErrors hideGrammaticalErrors activeWritingStyle proofState formsDesign attachedTemplate linkStyles "
+    "stylePaneFormatFilter stylePaneSortMethod documentType mailMerge revisionView trackRevisions doNotTrackMoves "
+    "doNotTrackFormatting documentProtection autoFormatOverride styleLockTheme styleLockQFSet defaultTabStop autoHyphenation "
+    "consecutiveHyphenLimit hyphenationZone doNotHyphenateCaps showEnvelope summaryLength clickAndTypeStyle defaultTableStyle "
+    "evenAndOddHeaders bookFoldRevPrinting bookFoldPrinting bookFoldPrintingSheets drawingGridHorizontalSpacing "
+    "drawingGridVerticalSpacing displayHorizontalDrawingGridEvery displayVerticalDrawingGridEvery "
+    "doNotUseMarginsForDrawingGridOrigin drawingGridHorizontalOrigin drawingGridVerticalOrigin doNotShadeFormData "
+    "noPunctuationKerning characterSpacingControl printTwoOnOne strictFirstAndLastChars noLineBreaksAfter noLineBreaksBefore "
+    "savePreviewPicture doNotValidateAgainstSchema saveInvalidXml ignoreMixedContent alwaysShowPlaceholderText "
+    "doNotDemarcateInvalidXml saveXmlDataOnly useXSLTWhenSaving saveThroughXslt showXMLTags alwaysMergeEmptyNamespace "
+    "updateFields hdrShapeDefaults footnotePr endnotePr compat docVars rsids mathPr attachedSchema themeFontLang "
+    "clrSchemeMapping doNotIncludeSubdocsInStats doNotAutoCompressPictures forceUpgrade captions readModeInkLockDown "
+    "smartTagType schemaLibrary shapeDefaults doNotEmbedSmartTags decimalSymbol listSeparator").split()
+
+
 class Writer:
     def __init__(self, spec, image_width_cm=None):
         self.spec = spec
@@ -600,18 +637,24 @@ class Writer:
         return el
 
     @staticmethod
-    def _sp(line=None, before=None, after=None, before_lines=None):
+    def _sp(line=None, before=None, after=None, before_lines=None, after_lines=None):
         d = {}
         if before is not None or before_lines is not None:
             d["before"] = before or 0
         if before_lines is not None:
             d["beforeLines"] = before_lines
-        if after is not None:
-            d["after"] = after
+        if after is not None or after_lines is not None:
+            d["after"] = after or 0
+        if after_lines is not None:
+            d["afterLines"] = after_lines
         if line is not None:
             d["line"] = line
             d["lineRule"] = "auto"
         return d
+
+    def _spx(self, x):
+        """按参数里出现的键生成 spacing：line、before/after（twips）或 before_lines/after_lines（百分之一行）。"""
+        return self._sp(x.get("line"), x.get("before"), x.get("after"), x.get("before_lines"), x.get("after_lines"))
 
     NOIND = {"left": 0, "leftChars": 0, "firstLine": 0, "firstLineChars": 0}
 
@@ -632,57 +675,35 @@ class Writer:
 
         b = s["body"]
         st = self._style("Normal", "Normal", based=None)
-        self._ppr(st, spacing=self._sp(b["line"], b["before"], b["after"]),
-                  ind={"firstLine": 0, "firstLineChars": b["first_line_chars"]}, jc=b["jc"])
+        self._ppr(st, spacing=self._spx(b), ind={"firstLine": 0, "firstLineChars": b["first_line_chars"]}, jc=b["jc"])
         self._rpr(st, b["east_asia"], b["sz"], b["bold"])
 
         for lvl, h in s["headings"].items():
             st = self._style(h["style_id"], h["name"], nxt="Normal", ui=9)
-            self._ppr(st, keep_next=True, keep_lines=True, spacing=self._sp(h["line"], h["before"], h["after"]),
-                      ind=self.NOIND, jc="left", outline=h["outline"])
+            self._ppr(st, keep_next=True, keep_lines=True, spacing=self._spx(h), ind=self.NOIND, jc="left", outline=h["outline"])
             self._rpr(st, h["east_asia"], h["sz"], h["bold"])
-
-        tab = s["toc_tab"]
-        for key in ("toc1", "toc2"):
-            t = s[key]
-            st = self._style(t["style_id"], t["name"], nxt="Normal", ui=39, semi=True)
-            ind = dict(self.NOIND)
-            ind["leftChars"] = t["left_chars"]
-            self._ppr(st, tabs=[("right", tab["pos"], tab["leader"])],
-                      spacing=self._sp(t["line"], 0, 0, t["before_lines"]), ind=ind, jc="left")
-            self._rpr(st, t["east_asia"], t["sz"], t["bold"])
 
         c = s["caption"]
         st = self._style(c["style_id"], c["name"], nxt="Normal", ui=35, semi=True)
-        self._ppr(st, spacing=self._sp(c["line"], c["before"], c["after"]), ind=self.NOIND, jc=c["jc"])
+        self._ppr(st, spacing=self._spx(c), ind=self.NOIND, jc=c["jc"])
         self._rpr(st, c["east_asia"], c["sz"], c["bold"])
         tc_ = s["table_caption"]
         st = self._style(sid(tc_["style"]), tc_["style"], based=c["style_id"], nxt="Normal")
-        self._ppr(st, keep_next=True, spacing=self._sp(None, 0, None, tc_["before_lines"]))
+        self._ppr(st, keep_next=True, spacing=self._spx(tc_))
 
         im = s["image"]
         st = self._style(sid(im["style"]), im["style"], nxt="Normal")
-        self._ppr(st, keep_next=True, spacing=self._sp(im["line"], im["before"], im["after"]), ind=self.NOIND, jc=im["jc"])
+        self._ppr(st, keep_next=True, spacing=self._spx(im), ind=self.NOIND, jc=im["jc"])
 
         bat = s["body_after_table"]
         st = self._style(sid(bat["style"]), bat["style"], nxt="Normal")
         self._ppr(st, spacing=self._sp(None, 0, None, bat["before_lines"]))
 
-        for cv in s["cover"]:
-            st = self._style(sid(cv["style"]), cv["style"])
-            self._ppr(st, spacing=self._sp(s["cover_line"], cv["before"], 0), ind=self.NOIND, jc="center")
-            self._rpr(st, cv["east_asia"], cv["sz"], cv["bold"])
-
-        tt = s["toc_title"]
-        st = self._style(sid(tt["style"]), tt["style"], nxt="Normal")
-        self._ppr(st, pbb=tt["page_break_before"], spacing=self._sp(tt["line"], 0, tt["after"]), ind=self.NOIND, jc=tt["jc"])
-        self._rpr(st, tt["east_asia"], tt["sz"], tt["bold"])
-
         tb = s["table"]
         for role, name in tb["styles"].items():
             jc = {"header": "center", "left": "left", "right": "right", "center": "center"}[role]
             st = self._style(sid(name), name)
-            self._ppr(st, spacing=self._sp(tb["line"], tb["before"], tb["after"]), ind=self.NOIND, jc=jc)
+            self._ppr(st, spacing=self._spx(tb), ind=self.NOIND, jc=jc)
             self._rpr(st, tb["east_asia"], tb["sz"], role == "header")
 
         ts = self._style(sid(tb["style"]), tb["style"], stype="table", based="TableNormal", ui=59)
@@ -699,29 +720,60 @@ class Writer:
         sub(r, "b")
         sub(r, "bCs")
 
+        if s["layout"] == "article":
+            at = s["title"]
+            st = self._style(sid(at["style"]), at["style"], nxt="Normal")
+            self._ppr(st, keep_next=True, spacing=self._spx(at), ind=self.NOIND, jc=at["jc"])
+            self._rpr(st, at["east_asia"], at["sz"], at["bold"])
+            return
+
+        tab = s["toc_tab"]
+        for key in ("toc1", "toc2"):
+            t = s[key]
+            st = self._style(t["style_id"], t["name"], nxt="Normal", ui=39, semi=True)
+            ind = dict(self.NOIND)
+            ind["leftChars"] = t["left_chars"]
+            self._ppr(st, tabs=[("right", tab["pos"], tab["leader"])], spacing=self._sp(t["line"], 0, 0), ind=ind, jc="left")
+            self._rpr(st, t["east_asia"], t["sz"], t["bold"])
+
+        for cv in s["cover"]:
+            st = self._style(sid(cv["style"]), cv["style"])
+            self._ppr(st, spacing=self._sp(s["cover_line"], cv["before"], cv["after"]), ind=self.NOIND, jc="center")
+            self._rpr(st, cv["east_asia"], cv["sz"], cv["bold"])
+
+        tt = s["toc_title"]
+        st = self._style(sid(tt["style"]), tt["style"], nxt="Normal")
+        self._ppr(st, pbb=tt["page_break_before"], spacing=self._sp(tt["line"], tt["before"], tt["after"]), ind=self.NOIND, jc=tt["jc"])
+        self._rpr(st, tt["east_asia"], tt["sz"], tt["bold"])
+
         for key, style_id in (("header", "Header"), ("footer", "Footer")):
             hf = s[key]
             st = self._style(style_id, style_id.lower(), ui=99, semi=True)
-            self._ppr(st, spacing=self._sp(240, 0, 0), ind=self.NOIND, jc=hf["jc"])
+            ppr = self._ppr(st, spacing=self._sp(240, 0, 0), ind=self.NOIND, jc=hf["jc"])
+            if hf.get("border"):
+                bdr = etree.Element(w("pBdr"))
+                sub(bdr, "bottom", **hf["border"])
+                ppr.find(w("spacing")).addprevious(bdr)
             self._rpr(st, hf["east_asia"], hf["sz"], hf["bold"])
 
     def _setup_settings(self):
+        """不压缩图像（规范五（三））；有目录时另设 updateFields（finalize_package 在无目录时删掉）。按 CT_Settings 顺序插入。"""
         st = self.doc.settings.element
-        for tag in ("updateFields", "trackRevisions"):
+        for tag in ("updateFields", "trackRevisions", "doNotAutoCompressPictures"):
             for el in st.findall(w(tag)):
                 st.remove(el)
-        upd = etree.Element(w("updateFields"))
-        upd.set(w("val"), "true")
-        later = {"hdrShapeDefaults", "footnotePr", "endnotePr", "compat", "docVars", "rsids", "mathPr", "attachedSchema",
-                 "themeFontLang", "clrSchemeMapping", "doNotIncludeSubdocsInStats", "doNotAutoCompressPictures", "forceUpgrade",
-                 "captions", "readModeInkLockDown", "smartTagType", "schemaLibrary", "shapeDefaults", "doNotEmbedSmartTags",
-                 "decimalSymbol", "listSeparator"}
-        for ch in st:
-            if etree.QName(ch).localname in later:
-                ch.addprevious(upd)
-                break
-        else:
-            st.append(upd)
+        for tag in ("updateFields", "doNotAutoCompressPictures"):
+            el = etree.Element(w(tag))
+            if tag == "updateFields":
+                el.set(w("val"), "true")
+            idx = SETTINGS_ORDER.index(tag)
+            for ch in st:
+                name = etree.QName(ch).localname
+                if name in SETTINGS_ORDER and SETTINGS_ORDER.index(name) > idx:
+                    ch.addprevious(el)
+                    break
+            else:
+                st.append(el)
 
     def _setup_page(self, sec):
         pg = self.spec["page"]
@@ -750,39 +802,32 @@ class Writer:
         return p
 
     def cover(self, cover):
+        """封面 7 行，缺项由 render 预先报错；带标签的行（版本、编制单位、适用对象、日期）自动补标签。"""
         last = None
         for cv in self.spec["cover"]:
-            text = cover.get(cv["key"])
-            if text:
-                last = self.para(sid(cv["style"]), segs_of(text))
+            last = self.para(sid(cv["style"]), segs_of(cover_line(cv, cover[cv["key"]])))
         return last
 
-    def toc(self, entries=()):
-        """目录标题＋TOC 域。域结果预填一、二级标题文字和制表位（页码留空），
-        打开 Word 更新域后生成页码与超链接；没有标题时写占位提示。返回目录最后一段。"""
+    def article_title(self, title):
+        return self.para(sid(self.spec["title"]["style"]), segs_of(title))
+
+    def toc(self, levels=1):
+        """目录标题＋TOC 域。域结果只写提示语，不手工敲条目和页码；打开 Word 时按 updateFields 自动更新。返回目录最后一段。"""
         tt = self.spec["toc_title"]
         self.para(sid(tt["style"]), segs_of(tt["text"]))
-        styles = {1: self.spec["toc1"]["style_id"], 2: self.spec["toc2"]["style_id"]}
-        items = list(entries) or [(1, None)]
-        paras = []
-        for i, (lv, text) in enumerate(items):
-            p = self.para(styles[lv])
-            if i == 0:
-                self._fld(p, "begin", dirty=True)
-                it = sub(sub(p._p, "r"), "instrText")
-                it.set(XML_SPACE, "preserve")
-                it.text = " %s " % self.spec["toc_instr"]
-                self._fld(p, "separate")
-            r = sub(p._p, "r")
-            t = sub(r, "t")
-            t.set(XML_SPACE, "preserve")
-            t.text = self.spec["toc_placeholder"] if text is None else text
-            cjk_hint(r, t.text)
-            if text is not None:
-                sub(sub(p._p, "r"), "tab")
-            paras.append(p)
-        self._fld(paras[-1], "end")
-        return paras[-1]
+        p = self.para(self.spec["toc1"]["style_id"])
+        self._fld(p, "begin", dirty=True)
+        it = sub(sub(p._p, "r"), "instrText")
+        it.set(XML_SPACE, "preserve")
+        it.text = " %s " % self.spec["toc_instr"].format(levels=levels)
+        self._fld(p, "separate")
+        r = sub(p._p, "r")
+        t = sub(r, "t")
+        t.set(XML_SPACE, "preserve")
+        t.text = self.spec["toc_placeholder"]
+        cjk_hint(r, t.text)
+        self._fld(p, "end")
+        return p
 
     @staticmethod
     def _fld(p, kind, dirty=False):
@@ -862,8 +907,6 @@ class Writer:
                     sub(tcpr, "vMerge", val="restart")
                 elif cell.get("vmerge") == "continue":
                     sub(tcpr, "vMerge")
-                if ri < hdr:
-                    sub(tcpr, "shd", val="clear", color="auto", fill=tb["header_fill"])
                 sub(tcpr, "vAlign", val="center")
                 role = "header" if ri < hdr else (aligns[gi] if span == 1 else "left")
                 style_id = sid(tb["styles"][role])
@@ -932,26 +975,19 @@ class Writer:
         self.body.remove(holder)
         return anchor
 
-    def headers(self, show_header=True):
-        """show_header=False：委托人要求不显示页眉电话（1.3（一）），页眉段落保留样式但不写文字。"""
+    def headers(self, header_text):
+        """第1节（封面＋目录）页眉页脚为空；第2节（正文）页眉写“文档名称（V版本）”，页脚 PAGE 域，页码从 1 起。
+        header_text 为空：委托人要求不显示页眉，页眉段落保留样式但不写文字。"""
         s = self.spec
         s1, s2 = self.doc.sections[0], self.doc.sections[1]
-        s1.different_first_page_header_footer = True
+        s1.different_first_page_header_footer = False
         s2.different_first_page_header_footer = False
-        for sec in (s1, s2):
-            h = sec.header
-            h.is_linked_to_previous = False
-            p = h.paragraphs[0]
-            p._p.get_or_add_pPr().style = "Header"
-            if show_header:
-                p.add_run(s["header"]["text"])
-        # 第1节：首页（封面）页眉页脚为空，目录页不编页码
-        s1.first_page_header.is_linked_to_previous = False
-        s1.first_page_header.paragraphs[0]._p.get_or_add_pPr().style = "Header"
-        s1.first_page_footer.is_linked_to_previous = False
-        s1.first_page_footer.paragraphs[0]._p.get_or_add_pPr().style = "Footer"
-        s1.footer.is_linked_to_previous = False
-        s1.footer.paragraphs[0]._p.get_or_add_pPr().style = "Footer"
+        for part, style in ((s1.header, "Header"), (s1.footer, "Footer"), (s2.header, "Header")):
+            part.is_linked_to_previous = False
+            part.paragraphs[0]._p.get_or_add_pPr().style = style
+        if header_text:
+            r = s2.header.paragraphs[0].add_run(header_text)
+            cjk_hint(r._r, header_text)
         f = s2.footer
         f.is_linked_to_previous = False
         p = f.paragraphs[0]
@@ -979,6 +1015,20 @@ class Writer:
             sp2.append(pn)
 
 
+def cover_line(cv, value):
+    """封面行文字：有标签的补上标签（“版本：”“编制单位：”“适用对象：”“日期：”），已带标签或同类前缀的不重复加。"""
+    v = str(value).strip()
+    label = cv["label"]
+    if not label:
+        return v
+    if cv["key"] == "version":
+        m = re.search(r"[Vv]?(\d+(?:\.\d+)*)", v)
+        return f"{label}V{m.group(1)}" if m else v
+    if re.match(r"^[^：:]{2,6}[：:]", v):
+        return v
+    return label + v
+
+
 # ---------------------------------------------------------------------- 关键数据
 def _key_data_re(spec):
     units = "|".join(re.escape(u) for u in sorted(spec["key_data"]["units"], key=len, reverse=True))
@@ -990,7 +1040,7 @@ NOT_DATA_AFTER = "年月日号时点版级期"
 
 def data_numbers(text, kd_re):
     """标题中的数据值（去掉标题编号，跳过日期、版本号）。"""
-    text = re.sub(r"^(\d+(?:\.\d+)*\.?|附录[A-Z]\s*)", "", text)
+    text = ck.strip_number(text)
     out = set()
     for m in kd_re.finditer(text):
         after = text[m.end():m.end() + 1]
@@ -1052,21 +1102,44 @@ def finalize_package(doc, title, author, toc):
             st.remove(el)
 
 
-def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", show_header=True, author=""):
-    """返回 (Document, 统计)。toc=False 时封面后直接分节进入正文。"""
+COVER_NAMES = {"unit": "单位名称", "title": "文档名称", "subtitle": "副标题", "version": "版本号", "dept": "编制单位",
+               "scope": "适用对象", "date": "日期"}
+
+
+def full_cover(spec, cover, version, date):
+    """合并缺省值、版本号与日期，返回封面 7 项；缺项报错（规范二（二）首页信息不得缺项，版本号不得留空）。"""
+    out = dict(spec.get("cover_defaults", {}))
+    out.update({k: v for k, v in cover.items() if v})
+    if version:
+        out["version"] = f"V{str(version).lstrip('Vv')}"
+    if date and not out.get("date"):
+        out["date"] = f"{date.year}年{date.month}月{date.day}日"
+    if spec["layout"] == "standard":
+        missing = [COVER_NAMES[cv["key"]] for cv in spec["cover"] if not out.get(cv["key"])]
+        if missing:
+            raise BuildError("封面缺少" + "、".join(missing) + "（规范二（二）首页信息不得缺项）；"
+                             "用 --subtitle、--scope、--version 等参数或 JSON 的 cover/meta 补上")
+    elif not out.get("title"):
+        raise BuildError("缺少文章标题：用 --title、JSON 的 cover.title 或 front matter 的 title 指定")
+    return out
+
+
+def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", show_header=True, author="", toc_levels=1):
+    """返回 (Document, 统计)。cover 为 full_cover 的结果。标准版式：封面＋目录一节、正文一节；公众号版式：标题＋正文一节。"""
     wr = Writer(spec, image_width_cm)
-    full_cover = dict(spec["cover_defaults"])
-    full_cover.update({k: v for k, v in cover.items() if v})
-    if not full_cover.get("title"):
-        raise BuildError("缺少文档名称：用 --title、JSON 的 cover.title 或 front matter 的 title 指定")
-    finalize_package(wr.doc, full_cover["title"], author, toc)
-    last_cover = wr.cover(full_cover)
-    entries = [(b["level"], seg_text(b["segs"])) for b in blocks if b["t"] == "h" and b["level"] <= 2]
-    wr.finish_sections(wr.toc(entries) if toc else last_cover)
-    stats = {"toc_entries": len(entries) if toc else 0, "key_data": 0}
+    std = spec["layout"] == "standard"
+    toc = toc and std
+    finalize_package(wr.doc, cover["title"], author, toc)
+    if std:
+        last_cover = wr.cover(cover)
+        wr.finish_sections(wr.toc(toc_levels) if toc else last_cover)
+    else:
+        wr.article_title(cover["title"])
+    stats = {"toc_levels": toc_levels if toc else 0, "key_data": 0}
     kd_re, kd_style = _key_data_re(spec), sid(spec["key_data"]["style"])
     head_nums = {}
     after_table = False
+    max_level = max(int(k) for k in spec["headings"])
     for b in blocks:
         t = b["t"]
         if t == "tbl":
@@ -1076,9 +1149,10 @@ def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", 
         if t == "h":
             # 标题字形完全由标题样式决定，不保留手工加粗
             text = seg_text(b["segs"])
-            head_nums = {lv: v for lv, v in head_nums.items() if lv < b["level"]}
-            head_nums[b["level"]] = data_numbers(text, kd_re)
-            p = wr.para(spec["headings"][str(b["level"])]["style_id"], [(text, False)])
+            level = min(b["level"], max_level)
+            head_nums = {lv: v for lv, v in head_nums.items() if lv < level}
+            head_nums[level] = data_numbers(text, kd_re)
+            p = wr.para(spec["headings"][str(level)]["style_id"], [(text, False)])
         elif t == "p":
             segs = b["segs"]
             if bold_data != "off":
@@ -1102,18 +1176,20 @@ def render(spec, cover, blocks, image_width_cm=None, toc=True, bold_data="off", 
             sp.set(w("beforeLines"), str(spec["body_after_table"]["before_lines"]))
             p._p.get_or_add_pPr().append(sp)
         after_table = False
-    wr.headers(show_header)
+    if std:
+        header_text = spec["header"]["template"].format(title=cover["title"], version=cover["version"].lstrip("Vv")) if show_header else ""
+        wr.headers(header_text)
     return wr.doc, stats
 
 
 # ====================================================================== 命名、落盘、自检
 def output_name(spec, title, seq, version, date):
-    safe = title.replace("/", "／")
-    if version:
+    """标准版式：名称-YYMMDD-V版本；对外文稿：编号. 月日-标题（规范六（一））。名称中的空格去掉，“/”改全角。"""
+    safe = re.sub(r"\s+", "", title).replace("/", "／") if spec["layout"] == "standard" else title.replace("/", "／")
+    if spec["layout"] == "standard":
         v = str(version).lstrip("Vv")
-        name = spec["naming"]["versioned"].format(seq=seq, title=safe, yymmdd=date.strftime("%y%m%d"), version=v)
-    else:
-        name = spec["naming"]["article"].format(seq=seq, month=date.month, day=date.day, title=safe)
+        return spec["naming"]["standard"].format(title=safe, yymmdd=date.strftime("%y%m%d"), version=v)
+    name = spec["naming"]["article"].format(seq=seq, month=date.month, day=date.day, title=safe)
     if seq in (None, ""):
         name = name.split(". ", 1)[1]
     return name
@@ -1150,32 +1226,32 @@ def body_texts(path):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="按总编室标准生成/重排 Word 文档")
+    ap = argparse.ArgumentParser(description="按总编室《文档编写规范》生成/重排 Word 文档")
     ap.add_argument("input", help=".json / .md / .txt / .docx")
     ap.add_argument("--out-dir", default=".", help="输出目录（默认当前目录）")
-    ap.add_argument("--title", help="封面文档名称（也用于文件名）")
-    ap.add_argument("--unit", help="封面单位名称")
-    ap.add_argument("--dept", help="封面部门")
-    ap.add_argument("--version-line", help="封面版本/适用对象行，如（V6）")
-    ap.add_argument("--scope", help="封面适用范围行")
-    ap.add_argument("--date-line", help="封面日期行，默认按 --date 写成“YYYY年M月D日”")
-    ap.add_argument("--cover-json", help="封面 JSON 文件，覆盖自动识别结果")
-    ap.add_argument("--seq", help="文件名序号")
-    ap.add_argument("--version", help="迭代版本号，给出则按“-YYMMDD-V版本号”命名")
-    ap.add_argument("--date", help="日期 YYYY-MM-DD，默认今天")
+    ap.add_argument("--doc-type", choices=("general", "manual", "article"),
+                    help="文种：general 通用文档（默认，中文编号）；manual 功能类文档（小数编号）；article 对外文稿（公众号版式）")
+    ap.add_argument("--title", help="文档名称（封面、页眉、文件名）")
+    ap.add_argument("--subtitle", help="封面副标题")
+    ap.add_argument("--unit", help="封面单位名称，默认安星达（西安）科技有限公司")
+    ap.add_argument("--dept", help="封面编制单位，默认总编室")
+    ap.add_argument("--scope", help="封面适用对象，如“企业管理员”")
+    ap.add_argument("--date-line", help="封面日期行，默认按 --date 写成“日期：YYYY年M月D日”")
+    ap.add_argument("--cover-json", help="封面 JSON 文件（键 unit、title、subtitle、dept、scope、date），覆盖自动识别结果")
+    ap.add_argument("--version", help="版本号（通用文档、功能类文档必填），如 2 或 2.0")
+    ap.add_argument("--seq", help="对外文稿编号，如 135")
+    ap.add_argument("--date", help="发送日期 YYYY-MM-DD，默认今天")
     ap.add_argument("--author", help="文件属性中的作者，默认留空；JSON 可写 meta.author")
-    ap.add_argument("--image-width-cm", type=float, help="同类图片统一宽度（厘米），不超过版心")
+    ap.add_argument("--image-width-cm", type=float, help="同组图片统一宽度（厘米），不超过版心")
     ap.add_argument("--toc", choices=("auto", "on", "off"),
-                    help="目录：auto（默认）按估算页数判断，5页以上必配；on 强制生成；off 不生成")
+                    help="目录：auto（默认）正文超过5页时生成；on 强制生成；off 不生成")
+    ap.add_argument("--toc-levels", type=int, choices=(1, 2), help="目录列几级标题，默认 1")
     ap.add_argument("--bold-data", choices=("off", "core", "all"),
                     help="关键数据加粗：off（默认）；core 只加粗与章节标题同值的数据；all 加粗全部“数字＋单位”")
-    ap.add_argument("--no-toc", action="store_true",
-                    help="不配目录（委托人特别要求，1.3（一）），不受5页规则限制；JSON 可写 meta.toc=\"none\"")
-    ap.add_argument("--no-header", action="store_true",
-                    help="不显示页眉电话（委托人特别要求，1.3（一））；默认按 2.1（三）显示")
+    ap.add_argument("--no-toc", action="store_true", help="委托人要求不配目录，不受5页规则限制；JSON 可写 meta.toc=\"none\"")
+    ap.add_argument("--no-header", action="store_true", help="委托人要求不显示页眉；默认正文页眉写“文档名称（V版本）”")
     a = ap.parse_args(argv)
 
-    spec = ck.load_spec()
     src = Path(a.input)
     ext = src.suffix.lower()
     try:
@@ -1187,33 +1263,49 @@ def main(argv=None):
             cover, blocks, meta, notes = read_docx(src)
         else:
             raise BuildError(f"不支持的输入类型：{ext}")
+        doc_type = a.doc_type or meta.get("doc_type") or "general"
+        spec = ck.spec_for_type(doc_type)
         detected_cover = [v for v in cover.values() if v]
         if a.cover_json:
             cover = json.loads(Path(a.cover_json).read_text(encoding="utf-8"))
             notes.append("封面按 --cover-json 指定")
-        for k, v in (("title", a.title), ("unit", a.unit), ("dept", a.dept), ("version", a.version_line),
+        for k, v in (("title", a.title), ("subtitle", a.subtitle), ("unit", a.unit), ("dept", a.dept),
                      ("scope", a.scope), ("date", a.date_line)):
             if v:
                 cover[k] = v
         seq = a.seq or meta.get("seq")
         version = a.version or meta.get("version")
+        if not version and cover.get("version"):
+            m = re.search(r"[Vv](\d+(?:\.\d+)*)", cover["version"])
+            version = m.group(1) if m else None
         date = dt.date.fromisoformat(a.date or meta.get("date") or dt.date.today().isoformat())
-        if not cover.get("date"):
-            cover["date"] = f"{date.year}年{date.month}月{date.day}日"
+        std = spec["layout"] == "standard"
+        if std and not version:
+            raise BuildError("缺少版本号：用 --version 或 JSON 的 meta.version 指定（规范二（二）版本号不得留空）")
+        cover = full_cover(spec, cover, version, date)
         toc_mode = a.toc or meta.get("toc") or "auto"
         client_no_toc = a.no_toc or toc_mode == "none"
-        if client_no_toc:
+        if client_no_toc or not std:
             toc_mode = "off"
+        toc_levels = int(a.toc_levels or meta.get("toc_levels") or 1)
         bold_mode = a.bold_data or meta.get("bold_data") or "off"
-        if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all"):
-            raise BuildError(f"toc 只能是 auto/on/off，bold_data 只能是 off/core/all：{toc_mode}/{bold_mode}")
+        if toc_mode not in ("auto", "on", "off") or bold_mode not in ("off", "core", "all") or toc_levels not in (1, 2):
+            raise BuildError(f"toc 只能是 auto/on/off，toc_levels 只能是 1/2，bold_data 只能是 off/core/all：{toc_mode}/{toc_levels}/{bold_mode}")
         show_header = not a.no_header and meta.get("header", True) is not False
         author = a.author or meta.get("author") or ""
-        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode, show_header, author)
-        title = cover.get("title")
+        heads = [seg_text(b["segs"]) for b in blocks if b["t"] == "h"]
+        numbering = ck.detect_numbering(heads)
+        if numbering and numbering != spec["doc_types"][doc_type]["numbering"]:
+            notes.append(f"提示：{spec['doc_types'][doc_type]['label']}默认用"
+                         f"{'中文编号“一、（一）”' if spec['doc_types'][doc_type]['numbering'] == 'cn' else '小数编号“1.／1.1”'}，"
+                         f"本稿标题用的是{'中文编号' if numbering == 'cn' else '小数编号'}；全文统一一套即可（规范三（二））")
+        doc, stats = render(spec, cover, blocks, a.image_width_cm, toc_mode != "off", bold_mode, show_header, author, toc_levels)
+        title = cover["title"]
         name = output_name(spec, title, seq, version, date)
-        if not seq:
-            notes.append("警告：未给序号，文件名省略“序号. ”前缀（3.5）")
+        if not std and not seq:
+            notes.append("警告：未给编号，文件名省略“编号. ”前缀（规范六（一））")
+        if std and re.search(r"\s", title):
+            notes.append("文件名中去掉了文档名称里的空格（规范六（一））")
         out_dir = Path(a.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         final = out_dir / name
@@ -1221,30 +1313,32 @@ def main(argv=None):
         os.close(fd)
         try:
             doc.save(tmp)
-            est = ck.Doc(tmp)
-            pages = ck.estimate_pages(est, spec)
-            est.z.close()
             need = spec["toc_min_pages"]
-            if toc_mode == "auto" and pages < need - spec["page_estimate"]["toc_auto_margin"]:
-                doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header, author)
-                doc.save(tmp)
-                notes.append(f"正文估算约{pages:.1f}页，不足{need}页，不配目录（2.2（六））；需要目录时加 --toc on")
-            elif client_no_toc:
-                notes.append(f"正文估算约{pages:.1f}页，按委托人要求不配目录（1.3（一））；检查时加 --no-toc")
-            elif toc_mode == "off" and pages >= need:
-                raise BuildError(f"正文估算约{pages:.1f}页，标准 2.2（六）要求{need}页以上配目录，不能用 --toc off")
-            elif toc_mode != "off":
-                notes.append(f"正文估算约{pages:.1f}页，已生成目录：预填{stats['toc_entries']}条一、二级标题，"
-                             "页码在 Word 中全选按 F9、选“更新整个目录”后生成")
+            if std:
+                est = ck.Doc(tmp)
+                pages = ck.estimate_pages(est, spec)
+                est.z.close()
+                if toc_mode == "auto" and pages <= need - spec["page_estimate"]["toc_auto_margin"]:
+                    doc, stats = render(spec, cover, blocks, a.image_width_cm, False, bold_mode, show_header, author, toc_levels)
+                    doc.save(tmp)
+                    notes.append(f"正文估算约{pages:.1f}页，内容较少，不设目录（规范二（三））；需要目录时加 --toc on")
+                elif client_no_toc:
+                    notes.append(f"正文估算约{pages:.1f}页，按委托人要求不配目录；检查时加 --no-toc")
+                elif toc_mode == "off" and pages > need:
+                    raise BuildError(f"正文估算约{pages:.1f}页，超过{need}页须设目录（规范二（三）），不能用 --toc off")
+                elif toc_mode != "off":
+                    notes.append(f"正文估算约{pages:.1f}页，已生成目录域（列{toc_levels}级标题）："
+                                 "打开 Word 时会提示更新域，选“是”生成条目和页码；WPS 中右键目录选“更新域”。交付前确认目录带页码")
             if bold_mode != "off":
                 how = "与章节标题同值的数据" if bold_mode == "core" else "全部“数字＋单位”"
                 notes.append(f"关键数据加粗 {stats['key_data']} 处（{how}，字符样式 {spec['key_data']['style']}）")
-            if not show_header:
-                notes.append("按委托人要求不显示页眉电话（1.3（一））；检查时加 --no-header")
+            if std and not show_header:
+                notes.append("按委托人要求不显示页眉；检查时加 --no-header")
             errs = ck.format_errors(tmp, spec, header=show_header, toc_required=not client_no_toc)
             if ext == ".docx":
                 errs += preserve_errors(src, tmp, detected_cover + [v for v in cover.values() if v]
-                                        + list(spec["cover_defaults"].values()))
+                                        + [cover_line(cv, cover[cv["key"]]) for cv in spec.get("cover", [])],
+                                        meta.get("cover_images", 0))
             if errs:
                 raise BuildError("自检未通过：\n  - " + "\n  - ".join(errs))
             um = os.umask(0)
@@ -1258,17 +1352,18 @@ def main(argv=None):
         print(f"失败：{ex}", file=sys.stderr)
         return 1
     print(f"已生成：{final}")
+    print(f"  · 文种：{spec['doc_types'][doc_type]['label']}（{'标准版式' if std else '公众号版式'}）")
     for n in notes:
         print(f"  · {n}")
     n_h = sum(1 for b in blocks if b["t"] == "h")
     n_i = sum(1 for b in blocks if b["t"] == "img")
     n_t = sum(1 for b in blocks if b["t"] == "tbl")
     print(f"  · 标题 {n_h} 个，图片 {n_i} 张，表格 {n_t} 张；版式自检通过")
-    print("  · 文字质量请再运行 check_docx.py")
+    print("  · 文字质量与交付前自检请再运行 check_docx.py")
     return 0
 
 
-def preserve_errors(src, out, cover_vals):
+def preserve_errors(src, out, cover_vals, cover_imgs=0):
     s_texts, s_imgs, s_tbls = body_texts(src)
     o_texts, o_imgs, o_tbls = body_texts(out)
     errs = []
@@ -1278,8 +1373,8 @@ def preserve_errors(src, out, cover_vals):
         import difflib
         diff = [x for x in difflib.unified_diff(s_body, o_body, lineterm="", n=0) if x[:1] in "+-" and x[:3] not in ("+++", "---")]
         errs.append("正文文字与原文不一致（漏段或改字）：" + " / ".join(diff[:6]))
-    if s_imgs != o_imgs:
-        errs.append(f"图片数量不一致：原文 {s_imgs} 张，输出 {o_imgs} 张")
+    if s_imgs - cover_imgs != o_imgs:
+        errs.append(f"图片数量不一致：原文 {s_imgs} 张（其中封面 {cover_imgs} 张不保留），输出 {o_imgs} 张")
     if s_tbls != o_tbls:
         errs.append(f"表格内容不一致：原文 {len(s_tbls)} 张，输出 {len(o_tbls)} 张")
     return errs

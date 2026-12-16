@@ -1,7 +1,7 @@
 {
   "name": "word-standard-format",
-  "description": "按安星达总编室《Word文档写作与排版标准》生成、重排和检查 Word（.docx）文件。",
-  "version": "1.4.0",
+  "description": "按总编室《文档编写规范》V2.0 生成、重排和检查 Word（.docx）文件：通用文档、功能类文档、对外文稿三类版式，十一项检查与交付前自检。",
+  "version": "2.0.0",
   "author": { "name": "总编室" },
   "repository": "https://github.com/luckyhong/word-standard-format",
   "keywords": ["docx", "word", "排版", "总编室"]

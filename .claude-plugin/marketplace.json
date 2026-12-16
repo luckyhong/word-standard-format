@@ -6,7 +6,7 @@
     {
       "name": "word-standard-format",
       "source": "./",
-      "description": "按总编室标准生成、重排和检查 Word 文档"
+      "description": "按总编室《文档编写规范》生成、重排和检查 Word 文档"
     }
   ]
 }

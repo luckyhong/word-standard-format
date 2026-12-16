@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""重新生成示例：示意截图 → 按 demo.json 生成 Word → 检查报告。在仓库根目录运行：
+"""重新生成示例：示意截图 → 按 demo.json（功能类文档）和 demo-summary.md（通用文档）生成 Word → 检查报告。
+在仓库根目录运行：
 
     python3 examples/make_demo.py
 
 产物：examples/assets/*.png（示意截图，纯色块绘制，不含真实界面）、
-examples/output/ 下的 .docx 与 check-report.txt。示例内容均为虚构。
+examples/output/ 下的两份 .docx 与 check-report-*.txt。示例内容均为虚构。
 """
 import struct
 import subprocess
@@ -115,20 +116,23 @@ def main():
     out.mkdir(exist_ok=True)
     for name, fn in (("course-list", course_list), ("course-form", course_form), ("course-stats", course_stats)):
         save_png(fn(), assets / f"{name}.png")
-    for old in out.glob("*.docx"):
+    for old in list(out.glob("*.docx")) + list(out.glob("check-report*.txt")):
         old.unlink()
-    r = subprocess.run([sys.executable, str(SCRIPTS / "build_docx.py"), "demo.json", "--out-dir", "output"],
-                       cwd=HERE, capture_output=True, text=True)
-    print(r.stdout + r.stderr)
-    if r.returncode:
-        return r.returncode
-    docx = next(out.glob("*.docx"))
-    # 用相对路径运行检查，报告中不出现本机目录
-    c = subprocess.run([sys.executable, str(SCRIPTS / "check_docx.py"), docx.name, "--format"],
-                       cwd=out, capture_output=True, text=True)
-    (out / "check-report.txt").write_text(c.stdout, encoding="utf-8")
-    print(c.stdout)
-    return 1 if c.returncode else 0
+    rc = 0
+    for src, report in (("demo.json", "check-report-manual.txt"), ("demo-summary.md", "check-report-summary.txt")):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "build_docx.py"), src, "--out-dir", "output"],
+                           cwd=HERE, capture_output=True, text=True)
+        print(r.stdout + r.stderr)
+        if r.returncode:
+            return r.returncode
+        docx = Path(r.stdout.split("已生成：", 1)[1].splitlines()[0]).name
+        # 用相对路径运行检查，报告中不出现本机目录
+        c = subprocess.run([sys.executable, str(SCRIPTS / "check_docx.py"), docx, "--format"],
+                           cwd=out, capture_output=True, text=True)
+        (out / report).write_text(c.stdout, encoding="utf-8")
+        print(c.stdout)
+        rc = rc or c.returncode
+    return rc
 
 
 if __name__ == "__main__":
